@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 const POLL_QUOTA_MS = 20_000;
 const POLL_TARGETS_MS = 5_000;
-const WIDGET_VERSION = '1.3.3';
+const WIDGET_VERSION = '1.3.4';
 
 function getActivePortFile() {
   if (process.env.AGY_BROWSER_ACTIVE_PORT_FILE) {
@@ -343,6 +343,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       display: flex; align-items: center; justify-content: space-between; gap: 16px;
       padding: 14px 16px;
     }
+    #\${SETTINGS_PANEL_ID} .gqs-row > :first-child { flex: 1; min-width: 0; }
     #\${SETTINGS_PANEL_ID} .gqs-row + .gqs-row {
       border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
     }
@@ -366,10 +367,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       transition: transform 150ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-switch[data-checked="true"] .gqs-switch-thumb { transform: translateX(16px); }
-    #\${SETTINGS_PANEL_ID} .gqs-seg { display: flex; flex-wrap: wrap; gap: 8px; }
+    #\${SETTINGS_PANEL_ID} .gqs-seg { display: flex; flex-wrap: nowrap; flex-shrink: 0; gap: 6px; }
     #\${SETTINGS_PANEL_ID} .gqs-pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-family: inherit;
+      display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-family: inherit;
       border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
       background: transparent; color: inherit; cursor: pointer;
       transition: border-color 120ms ease, background-color 120ms ease;
