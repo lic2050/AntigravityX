@@ -63,6 +63,10 @@ chmod +x install.sh
 rm -rf ~/.gemini/config/plugins/antigravity-x
 ```
 
+## 致谢
+
+- AI 工作时输入框流光效果参考并致敬了 [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) 项目。
+
 ## 开源协议
 
 [MIT](LICENSE)

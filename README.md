@@ -63,6 +63,10 @@ Remove the installed plugin directory (or disable it in Antigravity Customizatio
 rm -rf ~/.gemini/config/plugins/antigravity-x
 ```
 
+## Acknowledgements
+
+- The AI working composer glow effect is inspired by and pays tribute to [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools).
+
 ## License
 
 [MIT](LICENSE)
