@@ -104,10 +104,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   }
   if (typeof window.__geminiQuotaCleanup === 'function') {
     try { window.__geminiQuotaCleanup(); } catch {}
-    ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel']
-      .forEach((id) => document.getElementById(id)?.remove());
     delete window.__geminiQuotaCleanup;
   }
+  // 旧版残留节点无条件清理：旧脚本可能未导出 cleanup 或已提前退出
+  ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel']
+    .forEach((id) => document.getElementById(id)?.remove());
 
   const STYLE_ID = 'antigravity-x-widget-style';
   const WIDGET_ID = 'antigravity-x-card';
