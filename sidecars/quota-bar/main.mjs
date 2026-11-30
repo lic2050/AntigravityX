@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 const POLL_QUOTA_MS = 20_000;
 const POLL_TARGETS_MS = 5_000;
-const WIDGET_VERSION = '1.3.4';
+const WIDGET_VERSION = '1.3.5';
 
 function getActivePortFile() {
   if (process.env.AGY_BROWSER_ACTIVE_PORT_FILE) {
@@ -143,10 +143,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       beamSpeedDesc: '调整输入框流光光环匀速绕行一周的速度倍率。',
       paletteLabel: '流光配色',
       paletteDesc: '选择工作时输入框流光光环的色板。',
-      paletteGemini: 'Gemini',
-      paletteAurora: '极光',
-      palettePrism: '炫彩',
-      paletteNeon: '霓虹'
+      paletteStellar: '星途',
+      paletteGlacier: '冰川',
+      paletteSunset: '暮霞',
+      paletteCyber: '赛博'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -180,18 +180,18 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       beamSpeedDesc: 'Adjust the constant speed multiplier of the composer glow.',
       paletteLabel: 'Glow Palette',
       paletteDesc: 'Choose the color palette for the working composer glow.',
-      paletteGemini: 'Gemini',
-      paletteAurora: 'Aurora',
-      palettePrism: 'Prism',
-      paletteNeon: 'Neon'
+      paletteStellar: 'Stellar',
+      paletteGlacier: 'Glacier',
+      paletteSunset: 'Sunset',
+      paletteCyber: 'Cyber'
     }
   };
 
   const PALETTES = [
-    { id: 'gemini', labelKey: 'paletteGemini', colors: ['#4285f4', '#34a853', '#fbbc05', '#ea4335', '#a855f7'] },
-    { id: 'aurora', labelKey: 'paletteAurora', colors: ['#22d3ee', '#34d399', '#818cf8', '#a78bfa'] },
-    { id: 'prism', labelKey: 'palettePrism', colors: ['#f43f5e', '#f59e0b', '#10b981', '#3b82f6', '#ec4899'] },
-    { id: 'neon', labelKey: 'paletteNeon', colors: ['#06b6d4', '#d946ef', '#8b5cf6', '#38bdf8'] }
+    { id: 'stellar', labelKey: 'paletteStellar', colors: ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ec4899'] },
+    { id: 'glacier', labelKey: 'paletteGlacier', colors: ['#38bdf8', '#0ea5e9', '#67e8f9', '#818cf8'] },
+    { id: 'sunset', labelKey: 'paletteSunset', colors: ['#fb923c', '#f43f5e', '#d946ef', '#8b5cf6'] },
+    { id: 'cyber', labelKey: 'paletteCyber', colors: ['#00f5d4', '#00bbf9', '#9b5de5', '#f15bb5'] }
   ];
 
   const DEFAULT_SETTINGS = {
@@ -202,7 +202,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     hoverShowThirdParty: true,
     beamEnabled: true,
     beamSpeed: 1.0,
-    beamPalette: 'gemini'
+    beamPalette: 'stellar'
   };
 
   function resolveLang(langSetting) {
@@ -231,7 +231,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           beamSpeed: typeof parsed.beamSpeed === 'number' && Number.isFinite(parsed.beamSpeed)
             ? Math.max(0.3, Math.min(2.5, Math.round(parsed.beamSpeed * 10) / 10))
             : 1.0,
-          beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'gemini'
+          beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'stellar'
         };
       }
     } catch {}

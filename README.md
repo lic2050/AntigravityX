@@ -10,7 +10,7 @@ A lightweight, zero-dependency **Antigravity 2.0** plugin that displays **Gemini
 - **Flexible Display Modes**:
   - **Show All**: Always display both Gemini and Claude / GPT quotas.
   - **Gemini Only**: Show Gemini by default, with an optional **"Show Claude & GPT on hover"** toggle.
-- **AI Working Composer Glow**: Smoothly animates a full-gradient glowing arc around the chat input box while the AI is working, and fades out cleanly with zero idle CPU usage. Supports 4 palettes: `Gemini`, `Aurora`, `Prism`, and `Neon`.
+- **AI Working Composer Glow**: Smoothly animates a full-gradient glowing arc around the chat input box while the AI is working, and fades out cleanly with zero idle CPU usage. Supports 4 palettes: `Stellar`, `Glacier`, `Sunset`, and `Cyber`.
 - **Native Settings Entrypoint**: Injects an **AntigravityX** tab directly into Antigravity's Settings dialog (`Settings` -> `AntigravityX`, or click the `⚙` icon on the card).
 - **Bilingual UI (EN / ZH)**: Supports System auto-detection, English, and Simplified Chinese (`简体中文`).
 - **Zero Dependencies**: Powered purely by Node.js 22+ built-in `fetch` and `WebSocket` over Antigravity's local Language Server RPC and CDP.
@@ -53,7 +53,7 @@ Open Antigravity **Settings** -> **AntigravityX** (or click `⚙` on the bottom-
    - `Show All`
 4. **Working Composer Glow**:
    - Toggle on/off
-   - Palette selection: `Gemini`, `Aurora`, `Prism`, `Neon`
+   - Palette selection: `Stellar`, `Glacier`, `Sunset`, `Cyber`
 
 ## Uninstall
 
