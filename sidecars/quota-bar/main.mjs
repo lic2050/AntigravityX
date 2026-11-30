@@ -96,19 +96,26 @@ async function fetchAllQuotas() {
 // 注入到 Antigravity Electron 渲染进程的前端脚本（幂等、防重复挂载、支持中英双语、设置页入口与流光动画）
 const INJECTED_CLIENT_SCRIPT = `(() => {
   const VERSION = ${JSON.stringify(WIDGET_VERSION)};
-  if (window.__geminiQuotaState && window.__geminiQuotaState.version === VERSION) {
+  if (window.__antigravityXState && window.__antigravityXState.version === VERSION) {
     return true;
+  }
+  if (typeof window.__antigravityXCleanup === 'function') {
+    try { window.__antigravityXCleanup(); } catch {}
   }
   if (typeof window.__geminiQuotaCleanup === 'function') {
     try { window.__geminiQuotaCleanup(); } catch {}
+    ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel']
+      .forEach((id) => document.getElementById(id)?.remove());
+    delete window.__geminiQuotaCleanup;
   }
 
-  const STYLE_ID = 'gemini-quota-widget-style';
-  const WIDGET_ID = 'gemini-quota-card';
-  const BEAM_CANVAS_ID = 'gemini-quota-working-beam';
-  const SETTINGS_NAV_ID = 'gemini-quota-settings-nav';
-  const SETTINGS_PANEL_ID = 'gemini-quota-settings-panel';
-  const SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
+  const STYLE_ID = 'antigravity-x-widget-style';
+  const WIDGET_ID = 'antigravity-x-card';
+  const BEAM_CANVAS_ID = 'antigravity-x-working-beam';
+  const SETTINGS_NAV_ID = 'antigravity-x-settings-nav';
+  const SETTINGS_PANEL_ID = 'antigravity-x-settings-panel';
+  const SETTINGS_STORAGE_KEY = 'antigravity-x-settings-v1';
+  const LEGACY_SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
 
   const I18N = {
     zh: {
@@ -218,7 +225,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   function loadSettings() {
     try {
-      const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      let raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (!raw) {
+        const legacyRaw = localStorage.getItem(LEGACY_SETTINGS_STORAGE_KEY);
+        if (legacyRaw) {
+          localStorage.setItem(SETTINGS_STORAGE_KEY, legacyRaw);
+          localStorage.removeItem(LEGACY_SETTINGS_STORAGE_KEY);
+          raw = legacyRaw;
+        }
+      }
       if (raw) {
         const parsed = JSON.parse(raw);
         return {
@@ -428,11 +443,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   const state = {
     version: VERSION,
-    data: window.__geminiQuotaState?.data || null,
+    data: window.__antigravityXState?.data || window.__geminiQuotaState?.data || null,
     settings: loadSettings(),
     lastRenderKey: ''
   };
-  window.__geminiQuotaState = state;
+  window.__antigravityXState = state;
 
   function openPluginSettings() {
     if (document.getElementById(SETTINGS_NAV_ID)) {
@@ -1006,8 +1021,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           el.id = WIDGET_ID;
           el.addEventListener('click', (e) => {
             e.stopPropagation();
-            if (typeof window.__geminiQuotaRefresh === 'function') {
-              window.__geminiQuotaRefresh('refresh');
+            if (typeof window.__antigravityXRefresh === 'function') {
+              window.__antigravityXRefresh('refresh');
             }
           });
         }
@@ -1021,7 +1036,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     ensureSettingsEntry();
   }
 
-  window.__geminiQuotaUpdate = (data) => {
+  window.__antigravityXUpdate = (data) => {
     state.data = data;
     const el = document.getElementById(WIDGET_ID);
     if (el) renderWidget(el, true);
@@ -1047,7 +1062,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   observer.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('resize', scheduleMount);
 
-  window.__geminiQuotaCleanup = () => {
+  window.__antigravityXCleanup = () => {
     observer.disconnect();
     window.removeEventListener('resize', scheduleMount);
     if (beamRaf) cancelAnimationFrame(beamRaf);
@@ -1079,7 +1094,7 @@ class CdpSession {
       ws.addEventListener('open', async () => {
         try {
           await this.send('Runtime.enable');
-          await this.send('Runtime.addBinding', { name: '__geminiQuotaRefresh' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXRefresh' });
           await this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true });
           this.ready = true;
           resolve();
@@ -1099,7 +1114,7 @@ class CdpSession {
           this.pending.delete(msg.id);
           if (msg.error) rej(new Error(msg.error.message || 'CDP error'));
           else res(msg.result);
-        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__geminiQuotaRefresh') {
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXRefresh') {
           this.onRefreshRequest();
         } else if (msg.method === 'Runtime.executionContextsCleared') {
           setTimeout(() => {
@@ -1135,7 +1150,7 @@ class CdpSession {
   async pushQuota(quota) {
     if (!this.ready) return;
     await this.send('Runtime.evaluate', {
-      expression: `window.__geminiQuotaUpdate?.(${JSON.stringify(quota)})`,
+      expression: `window.__antigravityXUpdate?.(${JSON.stringify(quota)})`,
       returnByValue: true
     }).catch(() => {});
   }

@@ -4,8 +4,8 @@
     "main.mjs"
   ],
   "restart_policy": "always",
-  "display_name": "Gemini Quota Bar",
-  "description": "Polls Gemini 5h/weekly quota and renders a widget above the bottom-left settings button.",
+  "display_name": "AntigravityX",
+  "description": "Displays Gemini & Claude/GPT 5h/weekly quota above the bottom-left settings button with an AI working composer glow.",
   "has_web_ui": false,
   "agent_permissions": {
     "allows_user_interactions": false
