@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 const POLL_QUOTA_MS = 20_000;
 const POLL_TARGETS_MS = 5_000;
-const WIDGET_VERSION = '1.3.2';
+const WIDGET_VERSION = '1.3.3';
 
 function getActivePortFile() {
   if (process.env.AGY_BROWSER_ACTIVE_PORT_FILE) {
@@ -139,6 +139,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       hoverThirdParty: '鼠标悬停时显示 Claude 和 GPT 额度',
       beamLabel: '工作时输入框流光',
       beamDesc: 'AI 运行时沿输入框外框平滑旋转流光光环，空闲时淡出零占用。',
+      beamSpeedLabel: '流光速度',
+      beamSpeedDesc: '调整输入框流光光环匀速绕行一周的速度倍率。',
       paletteLabel: '流光配色',
       paletteDesc: '选择工作时输入框流光光环的色板。',
       paletteGemini: 'Gemini',
@@ -174,6 +176,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       hoverThirdParty: 'Show Claude & GPT on hover',
       beamLabel: 'Working Composer Glow',
       beamDesc: 'Smoothly animate a glowing border around the input box while AI is working.',
+      beamSpeedLabel: 'Glow Speed',
+      beamSpeedDesc: 'Adjust the constant speed multiplier of the composer glow.',
       paletteLabel: 'Glow Palette',
       paletteDesc: 'Choose the color palette for the working composer glow.',
       paletteGemini: 'Gemini',
@@ -197,6 +201,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     quotaMode: 'all', // 'gemini' | 'all'
     hoverShowThirdParty: true,
     beamEnabled: true,
+    beamSpeed: 1.0,
     beamPalette: 'gemini'
   };
 
@@ -223,6 +228,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           quotaMode: parsed.quotaMode === 'gemini' ? 'gemini' : 'all',
           hoverShowThirdParty: parsed.hoverShowThirdParty !== false,
           beamEnabled: parsed.beamEnabled !== false,
+          beamSpeed: typeof parsed.beamSpeed === 'number' && Number.isFinite(parsed.beamSpeed)
+            ? Math.max(0.3, Math.min(2.5, Math.round(parsed.beamSpeed * 10) / 10))
+            : 1.0,
           beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'gemini'
         };
       }
@@ -375,6 +383,12 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer;
     }
     #\${SETTINGS_PANEL_ID} .gqs-check input { width: 14px; height: 14px; accent-color: #2563eb; cursor: pointer; }
+    #\${SETTINGS_PANEL_ID} .gqs-range-wrap { display: flex; align-items: center; gap: 10px; min-width: 190px; }
+    #\${SETTINGS_PANEL_ID} .gqs-range { flex: 1; accent-color: #2563eb; cursor: pointer; height: 4px; }
+    #\${SETTINGS_PANEL_ID} .gqs-range-val {
+      min-width: 36px; text-align: right; font-size: 12px; font-weight: 500;
+      font-variant-numeric: tabular-nums; color: var(--foreground, inherit);
+    }
   \`;
   document.head.appendChild(style);
 
@@ -620,6 +634,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         </div>
         <div class="gqs-row gqs-row-sub" data-disabled="\${beamSubDisabled}">
           <div>
+            <div class="gqs-label">\${t('beamSpeedLabel')}</div>
+            <div class="gqs-desc">\${t('beamSpeedDesc')}</div>
+          </div>
+          <div class="gqs-range-wrap">
+            <input type="range" class="gqs-range" data-setting-range="beamSpeed" min="0.3" max="2.5" step="0.1" value="\${cfg.beamSpeed}" />
+            <span class="gqs-range-val">\${cfg.beamSpeed.toFixed(1)}x</span>
+          </div>
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${beamSubDisabled}">
+          <div>
             <div class="gqs-label">\${t('paletteLabel')}</div>
             <div class="gqs-desc">\${t('paletteDesc')}</div>
           </div>
@@ -660,6 +684,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     panel.querySelectorAll('[data-palette]').forEach(btn => {
       btn.addEventListener('click', () => {
         saveSettings({ ...state.settings, beamPalette: btn.getAttribute('data-palette') });
+      });
+    });
+    panel.querySelectorAll('[data-setting-range]').forEach(input => {
+      input.addEventListener('input', () => {
+        const val = Math.max(0.3, Math.min(2.5, Math.round(Number(input.value) * 10) / 10));
+        state.settings = { ...state.settings, beamSpeed: val };
+        try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings)); } catch {}
+        const label = input.parentElement?.querySelector('.gqs-range-val');
+        if (label) label.textContent = val.toFixed(1) + 'x';
       });
     });
   }
@@ -783,6 +816,40 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return 16;
   }
 
+  function pointOnRoundedRect(w, h, r, t) {
+    const straightW = Math.max(0, w - 2 * r);
+    const straightH = Math.max(0, h - 2 * r);
+    const arcLen = (Math.PI * r) / 2;
+    const total = 2 * straightW + 2 * straightH + 4 * arcLen;
+    let d = ((t % 1) + 1) % 1 * total;
+
+    if (d < straightW) return [r + d, 0];
+    d -= straightW;
+    if (d < arcLen) {
+      const a = -Math.PI / 2 + (d / arcLen) * (Math.PI / 2);
+      return [w - r + Math.cos(a) * r, r + Math.sin(a) * r];
+    }
+    d -= arcLen;
+    if (d < straightH) return [w, r + d];
+    d -= straightH;
+    if (d < arcLen) {
+      const a = (d / arcLen) * (Math.PI / 2);
+      return [w - r + Math.cos(a) * r, h - r + Math.sin(a) * r];
+    }
+    d -= arcLen;
+    if (d < straightW) return [w - r - d, h];
+    d -= straightW;
+    if (d < arcLen) {
+      const a = Math.PI / 2 + (d / arcLen) * (Math.PI / 2);
+      return [r + Math.cos(a) * r, h - r + Math.sin(a) * r];
+    }
+    d -= arcLen;
+    if (d < straightH) return [0, h - r - d];
+    d -= straightH;
+    const a = Math.PI + (d / arcLen) * (Math.PI / 2);
+    return [r + Math.cos(a) * r, r + Math.sin(a) * r];
+  }
+
   function hexToRgba(hex, alpha) {
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
@@ -790,18 +857,40 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return \`rgba(\${r},\${g},\${b},\${alpha})\`;
   }
 
-  function buildBeamGradient(ctx, cx, cy, angle, colors, alphaScale) {
-    const grad = ctx.createConicGradient(angle, cx, cy);
-    const arcSpan = 0.45;
-    grad.addColorStop(0, hexToRgba(colors[0], 0));
-    const count = colors.length;
-    for (let i = 0; i < count; i++) {
-      // 头部和尾部柔和淡入淡出，中间保持饱和全渐变
-      const pos = 0.04 + (i / Math.max(1, count - 1)) * (arcSpan - 0.08);
-      const edgeFade = i === 0 || i === count - 1 ? 0.72 : 1;
-      grad.addColorStop(pos, hexToRgba(colors[i], Math.min(1, alphaScale * edgeFade)));
+  function samplePaletteRgba(colors, u, alpha) {
+    const scaled = Math.max(0, Math.min(1, u)) * (colors.length - 1);
+    const i = Math.min(colors.length - 2, Math.floor(scaled));
+    const f = scaled - i;
+    const p = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+    const [r1, g1, b1] = p(colors[i]);
+    const [r2, g2, b2] = p(colors[i + 1]);
+    return \`rgba(\${Math.round(r1 + (r2 - r1) * f)},\${Math.round(g1 + (g2 - g1) * f)},\${Math.round(b1 + (b2 - b1) * f)},\${alpha})\`;
+  }
+
+  function buildUniformBeamGradient(ctx, rw, rh, radius, phase, colors, alphaScale) {
+    // 将周长等弧长参数 t 映射到极角，使长边与短边保持相同的视觉线速度
+    const cx = rw / 2;
+    const cy = rh / 2;
+    const arcFrac = 0.36;
+    const [hx, hy] = pointOnRoundedRect(rw, rh, radius, phase);
+    const startAngle = Math.atan2(hy - cy, hx - cx);
+    const grad = ctx.createConicGradient(startAngle, cx, cy);
+    const TWO_PI = Math.PI * 2;
+    const samples = 18;
+    let lastStop = -1;
+
+    for (let i = 0; i <= samples; i++) {
+      const u = i / samples;
+      const [px, py] = pointOnRoundedRect(rw, rh, radius, phase + u * arcFrac);
+      const theta = Math.atan2(py - cy, px - cx);
+      let stop = (((theta - startAngle) % TWO_PI) + TWO_PI) % TWO_PI / TWO_PI;
+      if (i === 0) stop = 0;
+      else if (stop <= lastStop) stop = Math.min(0.98, lastStop + 0.001);
+      lastStop = stop;
+      const fade = Math.sin(u * Math.PI);
+      grad.addColorStop(stop, samplePaletteRgba(colors, u, Math.min(1, alphaScale * fade)));
     }
-    grad.addColorStop(arcSpan, hexToRgba(colors[count - 1], 0));
+    grad.addColorStop(Math.min(0.99, lastStop + 0.005), 'rgba(0,0,0,0)');
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     return grad;
   }
@@ -846,13 +935,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       return;
     }
 
-    beamPhase = (beamPhase + dt * 0.28) % 1;
+    const speed = Number.isFinite(cfg.beamSpeed) ? cfg.beamSpeed : 1.0;
+    beamPhase = (beamPhase + dt * 0.25 * speed) % 1;
 
     const pad = 6;
     const rw = cw - pad * 2;
     const rh = ch - pad * 2;
     const radius = Math.min(resolveRadius(container), rw / 2, rh / 2);
-    const angle = beamPhase * Math.PI * 2;
 
     ctx.save();
     ctx.translate(pad, pad);
@@ -862,13 +951,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     // 外发光晕染层
     ctx.filter = 'blur(5px)';
     ctx.lineWidth = 6;
-    ctx.strokeStyle = buildBeamGradient(ctx, rw / 2, rh / 2, angle, palette.colors, beamAlpha * 0.55);
+    ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, beamPhase, palette.colors, beamAlpha * 0.55);
     ctx.stroke();
 
     // 核心平滑流光层
     ctx.filter = 'none';
     ctx.lineWidth = 2;
-    ctx.strokeStyle = buildBeamGradient(ctx, rw / 2, rh / 2, angle, palette.colors, beamAlpha * 0.95);
+    ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, beamPhase, palette.colors, beamAlpha * 0.95);
     ctx.stroke();
 
     ctx.restore();
