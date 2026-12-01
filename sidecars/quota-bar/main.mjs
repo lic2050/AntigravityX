@@ -1,10 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const POLL_QUOTA_MS = 20_000;
 const POLL_TARGETS_MS = 5_000;
-const WIDGET_VERSION = '1.3.5';
+const WIDGET_VERSION = '1.4.0';
+const REPO_RAW_BASE = 'https://raw.githubusercontent.com/lic2050/AntigravityX/main/';
 
 function getActivePortFile() {
   if (process.env.AGY_BROWSER_ACTIVE_PORT_FILE) {
@@ -26,6 +27,55 @@ function readDebugPort() {
     return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
   } catch {
     return null;
+  }
+}
+
+function compareVersions(a, b) {
+  const pa = String(a).split('.').map(n => Number(n) || 0);
+  const pb = String(b).split('.').map(n => Number(n) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+async function fetchRaw(path) {
+  const res = await fetch(REPO_RAW_BASE + path, {
+    signal: AbortSignal.timeout(8000),
+    headers: { 'cache-control': 'no-cache' }
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.text();
+}
+
+async function checkForUpdate() {
+  const manifest = JSON.parse(await fetchRaw('plugin.json'));
+  const latest = typeof manifest.version === 'string' ? manifest.version.trim() : '';
+  if (!/^\d+\.\d+\.\d+$/.test(latest)) throw new Error('Invalid version in plugin.json');
+  return { current: WIDGET_VERSION, latest, hasUpdate: compareVersions(WIDGET_VERSION, latest) < 0 };
+}
+
+// sidecar 的 cwd 即安装目录 sidecars/quota-bar；先全部下载校验再逐个原子替换，避免半成品
+async function installUpdate(latest) {
+  const [mainSrc, sidecarCfg, pluginCfg] = await Promise.all([
+    fetchRaw('sidecars/quota-bar/main.mjs'),
+    fetchRaw('sidecars/quota-bar/sidecar.json'),
+    fetchRaw('plugin.json')
+  ]);
+  if (JSON.parse(pluginCfg).version !== latest) throw new Error('Manifest version mismatch');
+  if (!mainSrc.includes('INJECTED_CLIENT_SCRIPT')) throw new Error('Unexpected main.mjs');
+  const sidecarDir = process.cwd();
+  if (!existsSync(join(sidecarDir, 'main.mjs'))) throw new Error('Sidecar directory not found');
+  const writes = [
+    [join(sidecarDir, 'main.mjs'), mainSrc],
+    [join(sidecarDir, 'sidecar.json'), sidecarCfg],
+    [join(sidecarDir, '..', '..', 'plugin.json'), pluginCfg]
+  ];
+  for (const [file, content] of writes) {
+    if (!existsSync(dirname(file))) throw new Error('Missing ' + dirname(file));
+    writeFileSync(file + '.tmp', content);
+    renameSync(file + '.tmp', file);
   }
 }
 
@@ -117,6 +167,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const SETTINGS_PANEL_ID = 'antigravity-x-settings-panel';
   const SETTINGS_STORAGE_KEY = 'antigravity-x-settings-v1';
   const LEGACY_SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
+  const UPDATE_TOAST_ID = 'antigravity-x-update-toast';
+  const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
+  const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
+  const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
   const I18N = {
     zh: {
@@ -154,7 +208,21 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       paletteStellar: '星途',
       paletteGlacier: '冰川',
       paletteSunset: '暮霞',
-      paletteCyber: '赛博'
+      paletteCyber: '赛博',
+      updateLabel: '检查更新',
+      updateDesc: '检查 GitHub 上的新版本，当前版本',
+      checkUpdate: '检查更新',
+      autoUpdateLabel: '自动检查更新',
+      autoUpdateDesc: '每 6 小时自动检查一次，有新版时提示一次。',
+      updateChecking: '检查中…',
+      updateLatest: '已是最新版本',
+      updateAvailable: '发现新版本',
+      updateFailed: '检查更新失败',
+      updateInstalling: '正在更新…',
+      updateInstalled: '已更新到',
+      updateRestart: '重启 Antigravity 后生效。',
+      updateNow: '立即更新',
+      updateLater: '稍后'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -191,7 +259,21 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       paletteStellar: 'Stellar',
       paletteGlacier: 'Glacier',
       paletteSunset: 'Sunset',
-      paletteCyber: 'Cyber'
+      paletteCyber: 'Cyber',
+      updateLabel: 'Updates',
+      updateDesc: 'Check GitHub for a newer version. Current version',
+      checkUpdate: 'Check for updates',
+      autoUpdateLabel: 'Auto check for updates',
+      autoUpdateDesc: 'Checks every 6 hours and notifies once per version.',
+      updateChecking: 'Checking…',
+      updateLatest: 'Up to date',
+      updateAvailable: 'New version',
+      updateFailed: 'Update check failed',
+      updateInstalling: 'Updating…',
+      updateInstalled: 'Updated to',
+      updateRestart: 'Restart Antigravity to apply.',
+      updateNow: 'Update now',
+      updateLater: 'Later'
     }
   };
 
@@ -210,7 +292,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     hoverShowThirdParty: true,
     beamEnabled: true,
     beamSpeed: 1.0,
-    beamPalette: 'stellar'
+    beamPalette: 'stellar',
+    autoCheckUpdate: true
   };
 
   function resolveLang(langSetting) {
@@ -247,7 +330,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           beamSpeed: typeof parsed.beamSpeed === 'number' && Number.isFinite(parsed.beamSpeed)
             ? Math.max(0.3, Math.min(2.5, Math.round(parsed.beamSpeed * 10) / 10))
             : 1.0,
-          beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'stellar'
+          beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'stellar',
+          autoCheckUpdate: parsed.autoCheckUpdate !== false
         };
       }
     } catch {}
@@ -406,6 +490,24 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       min-width: 36px; text-align: right; font-size: 12px; font-weight: 500;
       font-variant-numeric: tabular-nums; color: var(--foreground, inherit);
     }
+    #\${UPDATE_TOAST_ID} {
+      position: fixed; right: 18px; bottom: 18px; z-index: 2147483000;
+      box-sizing: border-box; width: 272px; padding: 12px 14px;
+      border-radius: 10px; border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+      background: var(--card, #1e1e1e); color: var(--foreground, inherit);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+    #\${UPDATE_TOAST_ID} .gqt-title { font-size: 13px; font-weight: 600; }
+    #\${UPDATE_TOAST_ID} .gqt-body { margin-top: 4px; font-size: 12px; opacity: 0.72; line-height: 1.45; }
+    #\${UPDATE_TOAST_ID} .gqt-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+    #\${UPDATE_TOAST_ID} .gqt-btn {
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-family: inherit;
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+      background: transparent; color: inherit; cursor: pointer;
+    }
+    #\${UPDATE_TOAST_ID} .gqt-btn:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
+    #\${UPDATE_TOAST_ID} .gqt-primary { border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }
   \`;
   document.head.appendChild(style);
 
@@ -446,7 +548,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     version: VERSION,
     data: window.__antigravityXState?.data || window.__geminiQuotaState?.data || null,
     settings: loadSettings(),
-    lastRenderKey: ''
+    lastRenderKey: '',
+    update: null,
+    updateStatus: null
   };
   window.__antigravityXState = state;
 
@@ -472,6 +576,121 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       }
     }, 50);
   }
+
+  // --- 版本更新：自动/手动检查，每个版本只提示一次 ---
+  function updateStatusText() {
+    const status = state.updateStatus;
+    if (!status) return '';
+    const suffix = status.version ? ' v' + status.version : '';
+    if (status.key === 'updateInstalled') return t('updateInstalled') + suffix + '：' + t('updateRestart');
+    if (status.key === 'updateAvailable') return t('updateAvailable') + suffix;
+    return t(status.key);
+  }
+
+  function notifiedVersion() {
+    try { return localStorage.getItem(UPDATE_NOTIFIED_KEY) || ''; } catch { return ''; }
+  }
+
+  function markNotified(version) {
+    try { localStorage.setItem(UPDATE_NOTIFIED_KEY, version); } catch {}
+  }
+
+  function dismissUpdateToast() {
+    state.update = null;
+    document.getElementById(UPDATE_TOAST_ID)?.remove();
+  }
+
+  function requestUpdateCheck(kind, manual = false) {
+    const request = window.__antigravityXCheckUpdate;
+    state.manualUpdateCheck = manual;
+    state.updateStatus = { key: kind === 'update' ? 'updateInstalling' : 'updateChecking' };
+    if (settingsActive) renderSettingsPanel();
+    if (typeof request !== 'function') {
+      state.updateStatus = { key: 'updateFailed' };
+      if (settingsActive) renderSettingsPanel();
+      return;
+    }
+    try { request(kind); } catch {}
+    if (kind === 'update') return;
+    setTimeout(() => {
+      if (state.updateStatus?.key !== 'updateChecking') return;
+      state.updateStatus = { key: 'updateFailed' };
+      if (settingsActive) renderSettingsPanel();
+    }, 12000);
+  }
+
+  function maybeAutoCheckUpdate() {
+    if (!state.settings.masterEnabled || !state.settings.autoCheckUpdate) return;
+    if (typeof window.__antigravityXCheckUpdate !== 'function') return;
+    let last = 0;
+    try { last = Number(localStorage.getItem(UPDATE_CHECKED_KEY)) || 0; } catch {}
+    if (Date.now() - last < UPDATE_INTERVAL_MS) return;
+    try { localStorage.setItem(UPDATE_CHECKED_KEY, String(Date.now())); } catch {}
+    requestUpdateCheck('check');
+  }
+
+  function renderUpdateToast() {
+    const info = state.update;
+    if (!info) {
+      dismissUpdateToast();
+      return;
+    }
+    let el = document.getElementById(UPDATE_TOAST_ID);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = UPDATE_TOAST_ID;
+      el.setAttribute('role', 'status');
+      document.body.appendChild(el);
+    }
+    const title = info.latestOnly
+      ? t('updateLatest') + (info.latest ? ' (v' + info.latest + ')' : '')
+      : (info.installed ? t('updateInstalled') : t('updateAvailable')) + ' v' + info.latest;
+    el.innerHTML =
+      '<div class="gqt-title">' + title + '</div>'
+      + (info.installed ? '<div class="gqt-body">' + t('updateRestart') + '</div>' : '')
+      + (info.latestOnly ? '' : '<div class="gqt-actions">'
+        + (info.installed ? '' : '<button type="button" class="gqt-btn gqt-primary" data-update-apply>' + t('updateNow') + '</button>')
+        + '<button type="button" class="gqt-btn" data-update-dismiss>' + t('updateLater') + '</button>'
+        + '</div>');
+    el.querySelector('[data-update-dismiss]')?.addEventListener('click', dismissUpdateToast);
+    el.querySelector('[data-update-apply]')?.addEventListener('click', () => {
+      dismissUpdateToast();
+      requestUpdateCheck('update');
+    });
+  }
+
+  window.__antigravityXUpdateInfo = (info) => {
+    if (!info || typeof info !== 'object') return;
+    if (info.error) {
+      state.manualUpdateCheck = false;
+      state.updateStatus = { key: 'updateFailed' };
+    } else if (info.installed) {
+      state.manualUpdateCheck = false;
+      state.updateStatus = { key: 'updateInstalled', version: info.latest };
+      markNotified(info.latest);
+      state.update = { latest: info.latest, installed: true };
+      renderUpdateToast();
+    } else if (info.hasUpdate) {
+      state.manualUpdateCheck = false;
+      state.updateStatus = { key: 'updateAvailable', version: info.latest };
+      if (notifiedVersion() !== info.latest) {
+        markNotified(info.latest);
+        state.update = { latest: info.latest, installed: false };
+        renderUpdateToast();
+      }
+    } else {
+      state.updateStatus = { key: 'updateLatest' };
+      if (state.manualUpdateCheck) {
+        state.manualUpdateCheck = false;
+        state.update = { latest: info.latest, latestOnly: true };
+        renderUpdateToast();
+        setTimeout(() => {
+          if (state.update?.latestOnly) dismissUpdateToast();
+        }, 3000);
+      }
+    }
+    if (settingsActive) renderSettingsPanel();
+  };
 
   function renderWidget(el, force = false) {
     const data = state.data;
@@ -674,6 +893,24 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           </div>
         </div>
       </div>
+
+      <div class="gqs-section" data-disabled="\${subDisabled}">
+        <div class="gqs-row">
+          <div>
+            <div class="gqs-label">\${t('updateLabel')}</div>
+            <div class="gqs-desc">\${t('updateDesc')} v\${VERSION}</div>
+          </div>
+          <button type="button" class="gqs-pill" data-update-check>\${t('checkUpdate')}</button>
+        </div>
+        <div class="gqs-row gqs-row-sub">
+          <div>
+            <div class="gqs-label">\${t('autoUpdateLabel')}</div>
+            <div class="gqs-desc">\${t('autoUpdateDesc')}</div>
+          </div>
+          \${renderSwitch('autoCheckUpdate', cfg.autoCheckUpdate)}
+        </div>
+        \${updateStatusText() ? '<div class="gqs-row gqs-row-sub"><div class="gqs-desc" data-update-status>' + updateStatusText() + '</div></div>' : ''}
+      </div>
     \`;
 
     panel.querySelectorAll('[data-setting]').forEach(btn => {
@@ -702,6 +939,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       btn.addEventListener('click', () => {
         saveSettings({ ...state.settings, beamPalette: btn.getAttribute('data-palette') });
       });
+    });
+    panel.querySelectorAll('[data-update-check]').forEach(btn => {
+      btn.addEventListener('click', () => requestUpdateCheck('check', true));
     });
     panel.querySelectorAll('[data-setting-range]').forEach(input => {
       input.addEventListener('input', () => {
@@ -1035,6 +1275,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     syncBeam();
     ensureSettingsEntry();
+    maybeAutoCheckUpdate();
   }
 
   window.__antigravityXUpdate = (data) => {
@@ -1071,6 +1312,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     document.getElementById(BEAM_CANVAS_ID)?.remove();
     document.getElementById(SETTINGS_NAV_ID)?.remove();
     document.getElementById(SETTINGS_PANEL_ID)?.remove();
+    document.getElementById(UPDATE_TOAST_ID)?.remove();
   };
 
   ensureMounted();
@@ -1096,6 +1338,7 @@ class CdpSession {
         try {
           await this.send('Runtime.enable');
           await this.send('Runtime.addBinding', { name: '__antigravityXRefresh' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXCheckUpdate' });
           await this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true });
           this.ready = true;
           resolve();
@@ -1117,6 +1360,8 @@ class CdpSession {
           else res(msg.result);
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXRefresh') {
           this.onRefreshRequest();
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXCheckUpdate') {
+          void handleUpdateRequest(msg.params?.payload, this);
         } else if (msg.method === 'Runtime.executionContextsCleared') {
           setTimeout(() => {
             if (!this.closed) {
@@ -1148,6 +1393,14 @@ class CdpSession {
     });
   }
 
+  async pushUpdateInfo(info) {
+    if (!this.ready) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXUpdateInfo?.(${JSON.stringify(info)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
   async pushQuota(quota) {
     if (!this.ready) return;
     await this.send('Runtime.evaluate', {
@@ -1159,6 +1412,20 @@ class CdpSession {
   close() {
     this.closed = true;
     try { this.ws?.close(); } catch {}
+  }
+}
+
+async function handleUpdateRequest(kind, session) {
+  try {
+    const info = await checkForUpdate();
+    if (kind === 'update' && info.hasUpdate) {
+      await installUpdate(info.latest);
+      await session.pushUpdateInfo({ ...info, installed: true });
+      return;
+    }
+    await session.pushUpdateInfo(info);
+  } catch (err) {
+    await session.pushUpdateInfo({ error: err?.message || 'Update check failed', current: WIDGET_VERSION });
   }
 }
 
