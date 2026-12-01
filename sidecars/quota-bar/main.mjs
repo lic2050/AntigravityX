@@ -1,11 +1,71 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const POLL_QUOTA_MS = 20_000;
 const POLL_TARGETS_MS = 5_000;
-const WIDGET_VERSION = '1.4.0';
+const COLD_START_GRACE_MS = 2_500;
+const RELAUNCH_MAX_ATTEMPTS = 2;
+const RELAUNCH_VERIFY_MS = 45_000;
+const RELAUNCH_RETRY_GAP_MS = 20_000;
+const LOG_MAX_BYTES = 256 * 1024;
+const HAS_DEBUG_PORT_RE = /(?:^|\s)--remote-debugging-port(?:=\S+|\s+\d+|\b)/;
 const REPO_RAW_BASE = 'https://raw.githubusercontent.com/lic2050/AntigravityX/main/';
+
+const SIDECAR_DIR = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_DIR = join(SIDECAR_DIR, '..', '..');
+
+function readPluginManifest() {
+  try {
+    const parsed = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// 版本号唯一来源是 plugin.json，避免 sidecar 与清单版本漂移导致更新检测永远提示"有新版"
+function resolveWidgetVersion() {
+  const raw = String(readPluginManifest()?.version || '').trim();
+  return /^\d+\.\d+\.\d+$/.test(raw) ? raw : '0.0.0';
+}
+
+const WIDGET_VERSION = resolveWidgetVersion();
+
+function getPluginDataDir() {
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-x');
+}
+
+function getLogFile() {
+  return join(getPluginDataDir(), 'run.log');
+}
+
+// 宿主只把启动横幅写进 sidecar.log，插件自身必须自建日志，否则注入失败时完全无迹可循
+function logLine(message) {
+  const line = `[${new Date().toISOString()}] ${message}`;
+  try {
+    console.log(line);
+  } catch {}
+  try {
+    const file = getLogFile();
+    mkdirSync(dirname(file), { recursive: true });
+    let previous = '';
+    try {
+      const current = readFileSync(file);
+      if (current.length <= LOG_MAX_BYTES) previous = current.toString('utf8');
+    } catch {}
+    writeFileSync(file, previous + line + '\n', { encoding: 'utf8' });
+  } catch {}
+}
+
+let lastLoggedPortState = null;
+function logPortState(message) {
+  if (lastLoggedPortState === message) return;
+  lastLoggedPortState = message;
+  logLine(message);
+}
 
 function getActivePortFile() {
   if (process.env.AGY_BROWSER_ACTIVE_PORT_FILE) {
@@ -28,6 +88,374 @@ function readDebugPort() {
   } catch {
     return null;
   }
+}
+
+function getRelaunchStateFile() {
+  return join(getPluginDataDir(), 'relaunch-state.json');
+}
+
+const RELAUNCH_STATE_SCHEMA = 2;
+
+function emptyRelaunchState() {
+  return {
+    schemaVersion: RELAUNCH_STATE_SCHEMA,
+    widgetVersion: WIDGET_VERSION,
+    attempts: 0,
+    lastAttemptAt: 0,
+    pendingSince: 0,
+    lastLsAddress: '',
+    gaveUp: false,
+    lastSuccessAt: 0
+  };
+}
+
+function readRelaunchState() {
+  const base = emptyRelaunchState();
+  let raw = null;
+  try {
+    raw = JSON.parse(readFileSync(getRelaunchStateFile(), 'utf8'));
+  } catch {
+    return base;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  // 旧版状态文件只有 consecutiveAttempts，缺少 schemaVersion，这里统一迁移并重置计数
+  if (raw.schemaVersion !== RELAUNCH_STATE_SCHEMA) return base;
+  return {
+    ...base,
+    widgetVersion: typeof raw.widgetVersion === 'string' ? raw.widgetVersion : base.widgetVersion,
+    attempts: Number.isFinite(raw.attempts) ? raw.attempts : 0,
+    lastAttemptAt: Number.isFinite(raw.lastAttemptAt) ? raw.lastAttemptAt : 0,
+    pendingSince: Number.isFinite(raw.pendingSince) ? raw.pendingSince : 0,
+    lastLsAddress: typeof raw.lastLsAddress === 'string' ? raw.lastLsAddress : '',
+    gaveUp: Boolean(raw.gaveUp),
+    lastSuccessAt: Number.isFinite(raw.lastSuccessAt) ? raw.lastSuccessAt : 0
+  };
+}
+
+function writeRelaunchState(state) {
+  try {
+    const file = getRelaunchStateFile();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file + '.tmp', JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(file + '.tmp', file);
+  } catch (err) {
+    logLine('relaunch state write failed: ' + (err?.message || err));
+  }
+}
+
+// 只有 CDP 真正可用时才清零尝试次数：失败的重启绝不能重置计数，否则会退化成无限重启循环
+function markRelaunchSuccess() {
+  const state = readRelaunchState();
+  if (state.attempts === 0 && !state.gaveUp && state.pendingSince === 0 && state.widgetVersion === WIDGET_VERSION) return;
+  writeRelaunchState({
+    ...state,
+    widgetVersion: WIDGET_VERSION,
+    attempts: 0,
+    pendingSince: 0,
+    gaveUp: false,
+    lastSuccessAt: Date.now()
+  });
+  logLine('CDP available again, relaunch guard reset');
+}
+
+function getSettingsFile() {
+  return join(getPluginDataDir(), 'settings.json');
+}
+
+function readHostSettings() {
+  try {
+    const parsed = JSON.parse(readFileSync(getSettingsFile(), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// 渲染进程的 origin 每次启动都会换端口（https://127.0.0.1:<random>），localStorage 因此丢失，
+// 设置必须由 sidecar 落盘到插件数据目录，重启后再推回页面。
+function writeHostSettings(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return null;
+  const next = { ...(readHostSettings() || {}), ...patch };
+  try {
+    const file = getSettingsFile();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file + '.tmp', JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSync(file + '.tmp', file);
+  } catch (err) {
+    logLine('settings write failed: ' + (err?.message || err));
+    return null;
+  }
+  return next;
+}
+
+// 渲染进程默认值变更（例如 enhancePrompt 由关改开）覆盖不了 localStorage 里的旧缓存，
+// 因此缺失键由 sidecar 落盘一次，页面每次注入都能拿到权威值。
+const HOST_SETTING_SEEDS = { enhancePrompt: true };
+
+function seedSettingsDefaults() {
+  const current = readHostSettings() || {};
+  const missing = {};
+  for (const [key, value] of Object.entries(HOST_SETTING_SEEDS)) {
+    if (!(key in current)) missing[key] = value;
+  }
+  if (Object.keys(missing).length === 0) return;
+  writeHostSettings(missing);
+  logLine('seeded default settings: ' + Object.keys(missing).join(', '));
+}
+
+function buildCleanChildEnv() {
+  const env = { ...process.env };
+  for (const key of [
+    'ELECTRON_RUN_AS_NODE',
+    'NODE_OPTIONS',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_AGENTAPI_EXE',
+    'AGY_BROWSER_ACTIVE_PORT_FILE',
+    'AGY_BROWSER_WS_URL'
+  ]) {
+    delete env[key];
+  }
+  return env;
+}
+
+function inspectRunningAntigravity() {
+  if (process.platform === 'darwin') {
+    let lines = [];
+    try {
+      lines = execFileSync('/bin/ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 3000 })
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+    } catch {
+      return null;
+    }
+    let appPath = '';
+    for (const line of lines) {
+      const args = line.replace(/^\d+\s+/, '');
+      const match = args.match(/^(\/.*\.app)\/Contents\/MacOS\/Antigravity(?:\s|$)/);
+      if (match && existsSync(match[1])) {
+        appPath = match[1];
+        break;
+      }
+    }
+    if (!appPath) {
+      for (const candidate of ['/Applications/Antigravity.app', join(homedir(), 'Applications', 'Antigravity.app')]) {
+        if (existsSync(candidate)) {
+          appPath = candidate;
+          break;
+        }
+      }
+    }
+    if (!appPath) return null;
+    const prefix = `${appPath}/Contents/`;
+    const hasDebugFlag = lines.some(line => {
+      const args = line.replace(/^\d+\s+/, '');
+      return args.startsWith(prefix) && HAS_DEBUG_PORT_RE.test(args);
+    });
+    return { target: appPath, hasDebugFlag };
+  }
+
+  if (process.platform === 'linux') {
+    let lines = [];
+    try {
+      lines = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 3000 })
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+    } catch {
+      return null;
+    }
+    let exePath = '';
+    let hasDebugFlag = false;
+    for (const line of lines) {
+      const m = line.match(/^(\d+)\s+(.*)$/);
+      if (!m) continue;
+      const [, pid, args] = m;
+      if (/(?:^|\s)--(?:type|import)=/.test(args)) continue;
+      if (!/(?:^|\/)antigravity(?:\s|$)/i.test(args.split(/\s+/)[0] || '')) continue;
+      if (HAS_DEBUG_PORT_RE.test(args)) hasDebugFlag = true;
+      if (!exePath) {
+        try {
+          exePath = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0] || '';
+        } catch {}
+        if (!exePath) exePath = args.split(/\s+/)[0] || '';
+      }
+    }
+    return exePath && existsSync(exePath) ? { target: exePath, hasDebugFlag } : null;
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      const raw = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+        ],
+        { encoding: 'utf8', timeout: 4000, windowsHide: true }
+      ).trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const hasDebugFlag = list.some(p => HAS_DEBUG_PORT_RE.test(p?.CommandLine || ''));
+      const mainProc = list.find(p => p?.ExecutablePath && !/--type=/i.test(p?.CommandLine || '')) || list.find(p => p?.ExecutablePath);
+      return mainProc?.ExecutablePath && existsSync(mainProc.ExecutablePath)
+        ? { target: mainProc.ExecutablePath, hasDebugFlag }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function scheduleRelaunchWithDebugPort(target) {
+  const childEnv = buildCleanChildEnv();
+
+  if (process.platform === 'darwin') {
+    // 直接向主进程发 SIGTERM 避免 osascript 权限弹窗，超时后再 SIGKILL 防止 Electron 单实例锁冲突
+    const script = [
+      "trap '' HUP TERM",
+      'pids=$(/bin/ps -axo pid=,args= | /usr/bin/awk -v p="$AGY_RELAUNCH_TARGET/Contents/MacOS/" \'{ pid=$1; sub(/^ *[0-9]+ +/, ""); if (index($0, p) == 1) print pid }\')',
+      'if [ -n "$pids" ]; then kill -TERM $pids >/dev/null 2>&1 || true; fi',
+      'i=0; while [ $i -lt 25 ] && /bin/ps -axo args= | /usr/bin/awk -v p="$AGY_RELAUNCH_TARGET/Contents/MacOS/" \'{ sub(/^ +/, ""); if (index($0, p) == 1) found=1 } END { exit !found }\'; do sleep 0.3; i=$((i+1)); done',
+      'pids=$(/bin/ps -axo pid=,args= | /usr/bin/awk -v p="$AGY_RELAUNCH_TARGET/Contents/MacOS/" \'{ pid=$1; sub(/^ *[0-9]+ +/, ""); if (index($0, p) == 1) print pid }\')',
+      'if [ -n "$pids" ]; then kill -KILL $pids >/dev/null 2>&1 || true; i=0; while [ $i -lt 15 ] && /bin/ps -axo args= | /usr/bin/awk -v p="$AGY_RELAUNCH_TARGET/Contents/MacOS/" \'{ sub(/^ +/, ""); if (index($0, p) == 1) found=1 } END { exit !found }\'; do sleep 0.2; i=$((i+1)); done; fi',
+      'sleep 0.5',
+      'target="$AGY_RELAUNCH_TARGET"; unset AGY_RELAUNCH_TARGET',
+      // 这里不能用 open -n：残留实例未退干净时 -n 会拉起第二个实例，被 Electron 单实例锁挡住后直接退出，
+      // 结果仍是"没有调试端口"，还会让 Dock 里出现异常图标。宁可放弃本次重启，也不要重复实例。
+      '/usr/bin/open -a "$target" --args --remote-debugging-port=0 >/dev/null 2>&1'
+    ].join('\n');
+    const child = spawn('sh', ['-c', script], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...childEnv, AGY_RELAUNCH_TARGET: target }
+    });
+    child.unref?.();
+    return true;
+  }
+
+  if (process.platform === 'linux') {
+    const script = [
+      "trap '' HUP TERM",
+      'pids=$(ps -eo pid=,args= | awk -v p="$AGY_RELAUNCH_TARGET" \'{ pid=$1; sub(/^ *[0-9]+ +/, ""); if (($0 == p || index($0, p " ") == 1) && index($0, " --type=") == 0 && index($0, " --import=") == 0) print pid }\')',
+      'if [ -n "$pids" ]; then kill -TERM $pids >/dev/null 2>&1 || true; fi',
+      'i=0; while [ $i -lt 25 ] && ps -eo args= | awk -v p="$AGY_RELAUNCH_TARGET" \'{ sub(/^ +/, ""); if (($0 == p || index($0, p " ") == 1) && index($0, " --type=") == 0 && index($0, " --import=") == 0) found=1 } END { exit !found }\'; do sleep 0.3; i=$((i+1)); done',
+      'pids=$(ps -eo pid=,args= | awk -v p="$AGY_RELAUNCH_TARGET" \'{ pid=$1; sub(/^ *[0-9]+ +/, ""); if ($0 == p || index($0, p " ") == 1) print pid }\')',
+      'if [ -n "$pids" ]; then kill -KILL $pids >/dev/null 2>&1 || true; sleep 0.5; fi',
+      'sleep 0.5',
+      'target="$AGY_RELAUNCH_TARGET"; unset AGY_RELAUNCH_TARGET',
+      'nohup "$target" --remote-debugging-port=0 >/dev/null 2>&1 &'
+    ].join('\n');
+    const child = spawn('sh', ['-c', script], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...childEnv, AGY_RELAUNCH_TARGET: target }
+    });
+    child.unref?.();
+    return true;
+  }
+
+  if (process.platform === 'win32') {
+    const psScript = [
+      '$target = $env:AGY_RELAUNCH_TARGET',
+      'Remove-Item Env:AGY_RELAUNCH_TARGET -ErrorAction SilentlyContinue',
+      '$procs = Get-CimInstance Win32_Process -Filter "Name=\'Antigravity.exe\'" -ErrorAction SilentlyContinue',
+      'foreach ($p in $procs) { try { Stop-Process -Id $p.ProcessId -ErrorAction SilentlyContinue } catch {} }',
+      'for ($i = 0; $i -lt 25; $i++) { if (-not (Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 300 }',
+      'Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+      'Start-Sleep -Milliseconds 500',
+      'if ($target -and (Test-Path -LiteralPath $target)) { Start-Process -FilePath $target -ArgumentList "--remote-debugging-port=0" }'
+    ].join('; ');
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...childEnv, AGY_RELAUNCH_TARGET: target }
+    });
+    child.unref?.();
+    return true;
+  }
+
+  return false;
+}
+
+// 冷启动的应用没有 --remote-debugging-port，宿主还会主动删除 DevToolsActivePort，
+// 此时 CDP 通道不存在，注入必然失败。这里带严格上限地补一次带调试端口的重启。
+function maybeAutoRelaunchWithDebugPort() {
+  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+  if (!lsAddress) {
+    logLine('CDP unavailable (ANTIGRAVITY_LS_ADDRESS missing), skip auto relaunch');
+    return false;
+  }
+  if (process.env.ANTIGRAVITY_X_NO_AUTO_RELAUNCH === '1') {
+    logLine('CDP unavailable, auto relaunch disabled by ANTIGRAVITY_X_NO_AUTO_RELAUNCH=1');
+    return false;
+  }
+  if (process.env.ELECTRON_OZONE_PLATFORM_HINT === 'headless') {
+    logLine('CDP unavailable, headless session, skip auto relaunch');
+    return false;
+  }
+
+  const now = Date.now();
+  let state = readRelaunchState();
+  if (state.widgetVersion !== WIDGET_VERSION) {
+    logLine(`plugin version changed ${state.widgetVersion} -> ${WIDGET_VERSION}, reset relaunch guard`);
+    state = emptyRelaunchState();
+    writeRelaunchState(state);
+  }
+
+  // 上一次重启还在验证窗口内：等结果，绝不连环杀进程
+  if (state.pendingSince) {
+    const elapsed = now - state.pendingSince;
+    if (elapsed < RELAUNCH_VERIFY_MS) {
+      logLine(`relaunch pending ${Math.round(elapsed / 1000)}s, waiting for DevToolsActivePort`);
+      return false;
+    }
+    logLine(`relaunch produced no DevToolsActivePort within ${Math.round(RELAUNCH_VERIFY_MS / 1000)}s, attempt failed`);
+    state = { ...state, pendingSince: 0 };
+    writeRelaunchState(state);
+  }
+
+  if (state.gaveUp) {
+    logLine(`auto relaunch disabled (gave up at ${state.attempts} attempts). Launch Antigravity manually with --remote-debugging-port=0, or delete ${getRelaunchStateFile()} to retry`);
+    return false;
+  }
+  if (state.lastAttemptAt && now - state.lastAttemptAt < RELAUNCH_RETRY_GAP_MS) return false;
+  if (state.attempts >= RELAUNCH_MAX_ATTEMPTS) {
+    writeRelaunchState({ ...state, attempts: state.attempts, gaveUp: true, pendingSince: 0 });
+    logLine(`auto relaunch hit the ${RELAUNCH_MAX_ATTEMPTS}-attempt cap, giving up to avoid a restart loop`);
+    return false;
+  }
+
+  const procInfo = inspectRunningAntigravity();
+  if (!procInfo) {
+    logLine('CDP unavailable and Antigravity process not found, skip auto relaunch');
+    return false;
+  }
+  if (procInfo.hasDebugFlag) {
+    logLine('Antigravity already runs with --remote-debugging-port but DevToolsActivePort is absent, waiting for the app to finish booting');
+    return false;
+  }
+
+  const attempts = state.attempts + 1;
+  writeRelaunchState({
+    ...state,
+    widgetVersion: WIDGET_VERSION,
+    attempts,
+    lastAttemptAt: now,
+    pendingSince: now,
+    lastLsAddress: lsAddress
+  });
+  const started = scheduleRelaunchWithDebugPort(procInfo.target);
+  if (!started) logLine('relaunch spawn failed, auto relaunch unsupported on this platform');
+  else logLine(`relaunch #${attempts}/${RELAUNCH_MAX_ATTEMPTS} requested for ${procInfo.target} (ls=${lsAddress})`);
+  return started;
 }
 
 function compareVersions(a, b) {
@@ -56,7 +484,7 @@ async function checkForUpdate() {
   return { current: WIDGET_VERSION, latest, hasUpdate: compareVersions(WIDGET_VERSION, latest) < 0 };
 }
 
-// sidecar 的 cwd 即安装目录 sidecars/quota-bar；先全部下载校验再逐个原子替换，避免半成品
+// 以本文件所在目录为安装目录（不依赖 cwd）；先全部下载校验再逐个原子替换，避免半成品
 async function installUpdate(latest) {
   const [mainSrc, sidecarCfg, pluginCfg] = await Promise.all([
     fetchRaw('sidecars/quota-bar/main.mjs'),
@@ -65,12 +493,12 @@ async function installUpdate(latest) {
   ]);
   if (JSON.parse(pluginCfg).version !== latest) throw new Error('Manifest version mismatch');
   if (!mainSrc.includes('INJECTED_CLIENT_SCRIPT')) throw new Error('Unexpected main.mjs');
-  const sidecarDir = process.cwd();
+  const sidecarDir = SIDECAR_DIR;
   if (!existsSync(join(sidecarDir, 'main.mjs'))) throw new Error('Sidecar directory not found');
   const writes = [
     [join(sidecarDir, 'main.mjs'), mainSrc],
     [join(sidecarDir, 'sidecar.json'), sidecarCfg],
-    [join(sidecarDir, '..', '..', 'plugin.json'), pluginCfg]
+    [join(PLUGIN_DIR, 'plugin.json'), pluginCfg]
   ];
   for (const [file, content] of writes) {
     if (!existsSync(dirname(file))) throw new Error('Missing ' + dirname(file));
@@ -103,23 +531,98 @@ function extractGroupBuckets(group) {
   };
 }
 
-async function fetchAllQuotas() {
+const AUTO_MODEL_PRIORITY = [
+  'gemini-4-hydrogen-low',
+  'gemini-3-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite'
+];
+
+const ENHANCE_SYSTEM_PROMPT = [
+  'You are an expert prompt engineer.',
+  'Rewrite the user draft into a clear, specific, well-structured prompt in the SAME language as the draft.',
+  'Preserve all original intent, technical terms, file paths, symbols, constraints, and examples.',
+  'Do NOT answer, execute, or explain the task. Do NOT add greetings or meta commentary.',
+  'Output ONLY the enhanced prompt text itself, without wrapping the entire output in a markdown code fence.'
+].join(' ');
+
+async function callLanguageServer(method, body = {}, timeoutMs = 8000) {
   const address = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
   const token = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
-  const url = `http://${address}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`;
+  const url = `http://${address}/exa.language_server_pb.LanguageServerService/${method}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { 'x-codeium-csrf-token': token } : {})
     },
-    body: '{}',
-    signal: AbortSignal.timeout(8000)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  const data = await res.json();
+  return res.json();
+}
+
+function modelCandidateScore(id) {
+  let score = 0;
+  if (!id.includes('-tiered-')) score += 4;
+  if (!/^gemini-2\.5-/.test(id)) score += 2;
+  return score;
+}
+
+async function fetchAvailableModels() {
+  const data = await callLanguageServer('GetAvailableModels', {}, 8000);
+  const rawModels = data?.response?.models;
+  if (!rawModels || typeof rawModels !== 'object') return [];
+  const byDisplay = new Map();
+  for (const [id, info] of Object.entries(rawModels)) {
+    if (!info || info.recommended !== true) continue;
+    const displayName = typeof info.displayName === 'string' ? info.displayName.trim() : '';
+    const model = typeof info.model === 'string' ? info.model.trim() : '';
+    if (!displayName || !model) continue;
+    if (/(?:^|-)image(?:$|-)|tts|audio/i.test(id)) continue;
+    const existing = byDisplay.get(displayName);
+    if (!existing || modelCandidateScore(id) > modelCandidateScore(existing.id)) {
+      byDisplay.set(displayName, {
+        id,
+        model,
+        displayName,
+        provider: typeof info.modelProvider === 'string' ? info.modelProvider : ''
+      });
+    }
+  }
+  return Array.from(byDisplay.values()).sort((a, b) => {
+    const aGoogle = a.provider === 'MODEL_PROVIDER_GOOGLE' ? 0 : 1;
+    const bGoogle = b.provider === 'MODEL_PROVIDER_GOOGLE' ? 0 : 1;
+    if (aGoogle !== bGoogle) return aGoogle - bGoogle;
+    return a.displayName.localeCompare(b.displayName);
+  });
+}
+
+function resolveEnhanceModel(modelId, models) {
+  const list = Array.isArray(models) ? models : [];
+  if (modelId && modelId !== 'auto') {
+    const matched = list.find(m => m.id === modelId || m.model === modelId);
+    if (matched) return matched;
+  }
+  for (const preferredId of AUTO_MODEL_PRIORITY) {
+    const matched = list.find(m => m.id === preferredId);
+    if (matched) return matched;
+  }
+  return list[0] || { id: 'gemini-4-hydrogen-low', model: 'MODEL_PLACEHOLDER_M527', displayName: 'Gemini 4 Hydrogen (Low)' };
+}
+
+function cleanEnhancedOutput(raw) {
+  let text = String(raw || '').trim();
+  const fence = text.match(/^```(?:markdown|md|text|prompt)?\r?\n([\s\S]*?)\r?\n```$/i);
+  if (fence) text = fence[1].trim();
+  return text;
+}
+
+async function fetchAllQuotas() {
+  const data = await callLanguageServer('RetrieveUserQuotaSummary', {}, 8000);
   const groups = Array.isArray(data?.response?.groups) ? data.response.groups : [];
 
   const geminiGroup = groups.find(g =>
@@ -168,6 +671,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const SETTINGS_STORAGE_KEY = 'antigravity-x-settings-v1';
   const LEGACY_SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
   const UPDATE_TOAST_ID = 'antigravity-x-update-toast';
+  const ENHANCE_BTN_ID = 'antigravity-x-enhance-btn';
   const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
   const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
   const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -222,7 +726,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       updateInstalled: '已更新到',
       updateRestart: '重启 Antigravity 后生效。',
       updateNow: '立即更新',
-      updateLater: '稍后'
+      updateLater: '稍后',
+      enhanceLabel: '增强提示词',
+      enhanceDesc: '在输入框操作区显示 ✨ 按钮，调用 Antigravity 内置模型优化提示词。',
+      enhanceModelLabel: '优化模型',
+      enhanceModelDesc: '选择用于优化提示词的 Antigravity 内置模型。',
+      enhanceModelAuto: '自动（推荐快速模型）',
+      enhanceAction: '增强提示词',
+      enhanceLoading: '模型优化中…',
+      enhanceUndo: '还原原文',
+      enhanceEmpty: '先在输入框写点内容',
+      enhanceDone: '已增强，再次点击还原',
+      enhanceFailed: '写入输入框失败，请重试',
+      enhanceModelFailed: '模型优化失败，请重试'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -273,7 +789,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       updateInstalled: 'Updated to',
       updateRestart: 'Restart Antigravity to apply.',
       updateNow: 'Update now',
-      updateLater: 'Later'
+      updateLater: 'Later',
+      enhanceLabel: 'Enhanced Prompt',
+      enhanceDesc: 'Shows a ✨ button in the composer that enhances your prompt using an Antigravity built-in model.',
+      enhanceModelLabel: 'Enhancement Model',
+      enhanceModelDesc: 'Choose the Antigravity built-in model used to enhance prompts.',
+      enhanceModelAuto: 'Auto (Recommended fast model)',
+      enhanceAction: 'Enhance prompt',
+      enhanceLoading: 'Enhancing with model…',
+      enhanceUndo: 'Restore original',
+      enhanceEmpty: 'Type something in the composer first',
+      enhanceDone: 'Enhanced. Click again to restore',
+      enhanceFailed: 'Could not update the composer, please retry',
+      enhanceModelFailed: 'Model enhancement failed, please retry'
     }
   };
 
@@ -293,7 +821,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     beamEnabled: true,
     beamSpeed: 1.0,
     beamPalette: 'stellar',
-    autoCheckUpdate: true
+    autoCheckUpdate: true,
+    enhancePrompt: true,
+    enhanceModel: 'auto'
   };
 
   function resolveLang(langSetting) {
@@ -305,6 +835,26 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   function t(key) {
     const lang = resolveLang(state.settings.language);
     return I18N[lang]?.[key] || I18N.en[key] || key;
+  }
+
+  function normalizeSettings(parsed) {
+    const source = parsed && typeof parsed === 'object' ? parsed : {};
+    return {
+      masterEnabled: source.masterEnabled !== false,
+      language: ['auto', 'zh', 'en'].includes(source.language) ? source.language : 'auto',
+      showQuota: source.showQuota !== false,
+      quotaMode: source.quotaMode === 'gemini' ? 'gemini' : 'all',
+      hoverShowThirdParty: source.hoverShowThirdParty !== false,
+      beamEnabled: source.beamEnabled !== false,
+      beamSpeed: typeof source.beamSpeed === 'number' && Number.isFinite(source.beamSpeed)
+        ? Math.max(0.3, Math.min(2.5, Math.round(source.beamSpeed * 10) / 10))
+        : 1.0,
+      beamPalette: PALETTES.some(p => p.id === source.beamPalette) ? source.beamPalette : 'stellar',
+      autoCheckUpdate: source.autoCheckUpdate !== false,
+      // 缺省即开启：老配置文件里没有这个键时也应显示按钮
+      enhancePrompt: source.enhancePrompt !== false,
+      enhanceModel: typeof source.enhanceModel === 'string' && source.enhanceModel.trim() ? source.enhanceModel.trim() : 'auto'
+    };
   }
 
   function loadSettings() {
@@ -319,31 +869,39 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         }
       }
       if (raw) {
-        const parsed = JSON.parse(raw);
-        return {
-          masterEnabled: parsed.masterEnabled !== false,
-          language: ['auto', 'zh', 'en'].includes(parsed.language) ? parsed.language : 'auto',
-          showQuota: parsed.showQuota !== false,
-          quotaMode: parsed.quotaMode === 'gemini' ? 'gemini' : 'all',
-          hoverShowThirdParty: parsed.hoverShowThirdParty !== false,
-          beamEnabled: parsed.beamEnabled !== false,
-          beamSpeed: typeof parsed.beamSpeed === 'number' && Number.isFinite(parsed.beamSpeed)
-            ? Math.max(0.3, Math.min(2.5, Math.round(parsed.beamSpeed * 10) / 10))
-            : 1.0,
-          beamPalette: PALETTES.some(p => p.id === parsed.beamPalette) ? parsed.beamPalette : 'stellar',
-          autoCheckUpdate: parsed.autoCheckUpdate !== false
-        };
+        return normalizeSettings(JSON.parse(raw));
       }
     } catch {}
     return { ...DEFAULT_SETTINGS };
   }
 
-  function saveSettings(next) {
-    state.settings = { ...next };
+  let settingsPushTimer = null;
+  function persistSettings() {
     try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings)); } catch {}
+    // localStorage 只做本次会话的缓存：宿主每次启动换端口导致 origin 变化，真正可靠的副本在 sidecar 侧
+    if (settingsPushTimer) return;
+    settingsPushTimer = setTimeout(() => {
+      settingsPushTimer = null;
+      try { window.__antigravityXSaveSettings?.(JSON.stringify(state.settings)); } catch {}
+    }, 300);
+  }
+
+  function saveSettings(next) {
+    state.settings = normalizeSettings({ ...state.settings, ...next });
+    persistSettings();
     ensureMounted();
     if (settingsActive) renderSettingsPanel();
   }
+
+  // sidecar 在每次注入后把落盘的设置推回来，保证重启后仍是用户上次的配置
+  window.__antigravityXApplySettings = (incoming) => {
+    if (!incoming || typeof incoming !== 'object') return false;
+    state.settings = normalizeSettings({ ...state.settings, ...incoming });
+    try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings)); } catch {}
+    ensureMounted();
+    if (settingsActive) renderSettingsPanel();
+    return true;
+  };
 
   const oldStyle = document.getElementById(STYLE_ID);
   if (oldStyle) oldStyle.remove();
@@ -377,8 +935,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     #\${WIDGET_ID} .gq-header-right { display: flex; align-items: center; gap: 5px; }
     #\${WIDGET_ID} .gq-icon-btn {
       display: inline-flex; align-items: center; justify-content: center;
-      width: 16px; height: 16px; padding: 0; border: none; border-radius: 4px;
-      background: transparent; color: inherit; cursor: pointer; opacity: 0.75; font-size: 11px;
+      width: 22px; height: 22px; padding: 0; border: none; border-radius: 4px;
+      background: transparent; color: inherit; cursor: pointer; opacity: 0.75; font-size: 18px; line-height: 1;
     }
     #\${WIDGET_ID} .gq-icon-btn:hover { opacity: 1; background: var(--secondary, rgba(128, 128, 128, 0.2)); }
     #\${WIDGET_ID}[data-compact="true"] .gq-header,
@@ -490,6 +1048,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       min-width: 36px; text-align: right; font-size: 12px; font-weight: 500;
       font-variant-numeric: tabular-nums; color: var(--foreground, inherit);
     }
+    #\${SETTINGS_PANEL_ID} .gqs-select {
+      min-width: 210px; max-width: 260px; padding: 6px 10px; border-radius: 8px;
+      font-size: 12px; font-family: inherit; color: var(--foreground, inherit);
+      background: var(--card, rgba(128, 128, 128, 0.12));
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+      cursor: pointer; outline: none;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-select:focus { border-color: #2563eb; }
     #\${UPDATE_TOAST_ID} {
       position: fixed; right: 18px; bottom: 18px; z-index: 2147483000;
       box-sizing: border-box; width: 272px; padding: 12px 14px;
@@ -508,6 +1074,42 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${UPDATE_TOAST_ID} .gqt-btn:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
     #\${UPDATE_TOAST_ID} .gqt-primary { border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }
+    #\${ENHANCE_BTN_ID} {
+      position: relative; display: inline-flex; align-items: center; justify-content: center;
+      width: 26px; height: 26px; padding: 0; margin-right: 2px; flex: 0 0 auto;
+      border: 1px solid transparent; border-radius: 999px;
+      background: transparent; color: var(--foreground, inherit);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      font-size: 14px; line-height: 1; cursor: pointer; opacity: 0.7;
+      transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+    }
+    #\${ENHANCE_BTN_ID}:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
+    #\${ENHANCE_BTN_ID}[data-empty="true"] { opacity: 0.55; }
+    #\${ENHANCE_BTN_ID}[data-state="done"] { opacity: 1; background: rgba(37, 99, 235, 0.16); border-color: rgba(37, 99, 235, 0.45); }
+    #\${ENHANCE_BTN_ID}[data-loading="true"] { opacity: 1; pointer-events: none; background: rgba(37, 99, 235, 0.12); border-color: rgba(37, 99, 235, 0.4); }
+    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-icon { animation: agx-enh-pulse 900ms ease-in-out infinite; }
+    @keyframes agx-enh-pulse {
+      0%, 100% { opacity: 0.45; transform: scale(0.9); }
+      50% { opacity: 1; transform: scale(1.12); }
+    }
+    #\${ENHANCE_BTN_ID}[data-hidden="true"] { display: none; }
+    #\${ENHANCE_BTN_ID}[data-mode="floating"] {
+      position: fixed; left: 0; top: 0; z-index: 2147483000;
+      background: var(--card, rgba(128, 128, 128, 0.10)); border-color: var(--border, rgba(128, 128, 128, 0.28));
+    }
+    #\${ENHANCE_BTN_ID} .agx-enh-icon { display: block; font-size: 14px; line-height: 1; }
+    #\${ENHANCE_BTN_ID} .agx-enh-tip {
+      position: absolute; right: calc(100% + 8px); top: 50%; z-index: 2147483001;
+      padding: 4px 8px; border-radius: 6px; white-space: nowrap; pointer-events: none;
+      font-size: 11px; font-weight: 400; line-height: 1.3;
+      background: var(--popover, var(--card, #1f1f1f)); color: var(--foreground, #fff);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+      opacity: 0; transform: translateY(-50%) translateX(2px);
+      transition: opacity 120ms ease, transform 120ms ease;
+    }
+    #\${ENHANCE_BTN_ID}:hover .agx-enh-tip,
+    #\${ENHANCE_BTN_ID}[data-tip="true"] .agx-enh-tip { opacity: 1; transform: translateY(-50%) translateX(0); }
   \`;
   document.head.appendChild(style);
 
@@ -547,12 +1149,22 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const state = {
     version: VERSION,
     data: window.__antigravityXState?.data || window.__geminiQuotaState?.data || null,
+    models: Array.isArray(window.__antigravityXState?.models) ? window.__antigravityXState.models : [],
     settings: loadSettings(),
     lastRenderKey: '',
     update: null,
     updateStatus: null
   };
   window.__antigravityXState = state;
+
+  window.__antigravityXModels = (models) => {
+    if (!Array.isArray(models)) return;
+    state.models = models;
+    if (settingsActive) {
+      const activeSelect = document.querySelector('#' + SETTINGS_PANEL_ID + ' [data-setting-select="enhanceModel"]');
+      if (!activeSelect || document.activeElement !== activeSelect) renderSettingsPanel();
+    }
+  };
 
   function openPluginSettings() {
     if (document.getElementById(SETTINGS_NAV_ID)) {
@@ -792,6 +1404,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   // --- 原生设置页内核入口与配置面板 ---
   let settingsActive = false;
 
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function renderSwitch(id, checked) {
     return \`<button type="button" class="gqs-switch" data-setting="\${id}" data-checked="\${checked ? 'true' : 'false'}" aria-checked="\${checked}"><span class="gqs-switch-thumb"></span></button>\`;
   }
@@ -897,6 +1518,27 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       <div class="gqs-section" data-disabled="\${subDisabled}">
         <div class="gqs-row">
           <div>
+            <div class="gqs-label">\${t('enhanceLabel')}</div>
+            <div class="gqs-desc">\${t('enhanceDesc')}</div>
+          </div>
+          \${renderSwitch('enhancePrompt', cfg.enhancePrompt)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${subDisabled || !cfg.enhancePrompt}">
+          <div>
+            <div class="gqs-label">\${t('enhanceModelLabel')}</div>
+            <div class="gqs-desc">\${t('enhanceModelDesc')}</div>
+          </div>
+          <select class="gqs-select" data-setting-select="enhanceModel">
+            <option value="auto"\${cfg.enhanceModel === 'auto' ? ' selected' : ''}>\${t('enhanceModelAuto')}</option>
+            \${state.models.map(m => \`<option value="\${escapeHtml(m.id)}"\${cfg.enhanceModel === m.id ? ' selected' : ''}>\${escapeHtml(m.displayName)}</option>\`).join('')}
+            \${cfg.enhanceModel !== 'auto' && !state.models.some(m => m.id === cfg.enhanceModel) ? \`<option value="\${escapeHtml(cfg.enhanceModel)}" selected>\${escapeHtml(cfg.enhanceModel)}</option>\` : ''}
+          </select>
+        </div>
+      </div>
+
+      <div class="gqs-section" data-disabled="\${subDisabled}">
+        <div class="gqs-row">
+          <div>
             <div class="gqs-label">\${t('updateLabel')}</div>
             <div class="gqs-desc">\${t('updateDesc')} v\${VERSION}</div>
           </div>
@@ -947,9 +1589,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       input.addEventListener('input', () => {
         const val = Math.max(0.3, Math.min(2.5, Math.round(Number(input.value) * 10) / 10));
         state.settings = { ...state.settings, beamSpeed: val };
-        try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings)); } catch {}
+        persistSettings();
         const label = input.parentElement?.querySelector('.gqs-range-val');
         if (label) label.textContent = val.toFixed(1) + 'x';
+      });
+    });
+    panel.querySelectorAll('[data-setting-select]').forEach(select => {
+      select.addEventListener('change', () => {
+        const key = select.getAttribute('data-setting-select');
+        saveSettings({ ...state.settings, [key]: select.value });
       });
     });
   }
@@ -1248,6 +1896,288 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
+  // --- 提示词增强：调用 Antigravity 内置模型进行改写，并支持一键还原原文 ---
+  const ENHANCE_MEMORY = { original: '', enhanced: '' };
+  let enhanceFlashTimer = null;
+  let pendingModelEnhance = null;
+  let enhanceSeq = 0;
+
+  function findComposerEditor() {
+    const box = document.querySelector('[data-testid="agent-input-box"]');
+    if (!box) return null;
+    if (box.matches('textarea, [contenteditable="true"], [role="textbox"]')) return box;
+    return box.querySelector('textarea:not([readonly]), [contenteditable="true"], [role="textbox"]');
+  }
+
+  function getComposerText(el) {
+    if (!el) return '';
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return el.value || '';
+    return el.innerText ?? el.textContent ?? '';
+  }
+
+  // contenteditable 编辑器（React/Lexical 一类）必须走 execCommand，直接改 textContent 不会同步到框架状态
+  function setComposerText(el, text) {
+    if (!el) return false;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (descriptor?.set) descriptor.set.call(el, text);
+      else el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    el.focus();
+    try {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      if (document.execCommand('insertText', false, text)) return true;
+    } catch {}
+    el.textContent = text;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: text }));
+    return true;
+  }
+
+  function setEnhanceTip(btn, text) {
+    if (!btn) return;
+    const tip = btn.querySelector('.agx-enh-tip');
+    if (tip) tip.textContent = text;
+    btn.setAttribute('aria-label', text);
+  }
+
+  function enhanceDefaultLabel(btn) {
+    if (btn?.dataset.loading === 'true') return t('enhanceLoading');
+    return btn?.dataset.state === 'done' ? t('enhanceUndo') : t('enhanceAction');
+  }
+
+  function flashEnhance(btn, message) {
+    if (!btn) return;
+    if (enhanceFlashTimer) clearTimeout(enhanceFlashTimer);
+    setEnhanceTip(btn, message);
+    btn.dataset.tip = 'true';
+    enhanceFlashTimer = setTimeout(() => {
+      enhanceFlashTimer = null;
+      btn.dataset.tip = 'false';
+      setEnhanceTip(btn, enhanceDefaultLabel(btn));
+    }, 1900);
+  }
+
+  function setEnhanceLoading(btn, loading) {
+    if (!btn) return;
+    btn.dataset.loading = loading ? 'true' : 'false';
+    if (loading) {
+      if (enhanceFlashTimer) {
+        clearTimeout(enhanceFlashTimer);
+        enhanceFlashTimer = null;
+      }
+      setEnhanceTip(btn, t('enhanceLoading'));
+      btn.dataset.tip = 'true';
+    } else if (!enhanceFlashTimer) {
+      btn.dataset.tip = 'false';
+      setEnhanceTip(btn, enhanceDefaultLabel(btn));
+    }
+  }
+
+  let pendingEnhance = null;
+
+  // 宿主（sidecar）用 CDP 原生输入把文本写进 Lexical 编辑器，结果通过这个回调传回页面
+  window.__antigravityXComposerTextResult = (ok) => {
+    const pending = pendingEnhance;
+    pendingEnhance = null;
+    if (!pending) return;
+    if (!ok) {
+      flashEnhance(pending.btn, t('enhanceFailed'));
+      return;
+    }
+    if (pending.restore) {
+      ENHANCE_MEMORY.original = '';
+      ENHANCE_MEMORY.enhanced = '';
+      if (pending.btn) pending.btn.dataset.state = 'idle';
+      flashEnhance(pending.btn, t('enhanceUndo'));
+      return;
+    }
+    ENHANCE_MEMORY.original = pending.original;
+    ENHANCE_MEMORY.enhanced = pending.text;
+    if (pending.btn) pending.btn.dataset.state = 'done';
+    flashEnhance(pending.btn, t('enhanceDone'));
+  };
+
+  window.__antigravityXEnhanceResult = (res) => {
+    const pending = pendingModelEnhance;
+    if (!pending || !res || (res.requestId && res.requestId !== pending.requestId)) return;
+    clearTimeout(pending.timer);
+    pendingModelEnhance = null;
+    setEnhanceLoading(pending.btn, false);
+    if (!res.ok) {
+      const msgKey = res.reason === 'composer' ? 'enhanceFailed' : 'enhanceModelFailed';
+      flashEnhance(pending.btn, t(msgKey));
+      return;
+    }
+    ENHANCE_MEMORY.original = res.original || pending.original;
+    ENHANCE_MEMORY.enhanced = res.enhanced || '';
+    if (pending.btn) pending.btn.dataset.state = 'done';
+    flashEnhance(pending.btn, t('enhanceDone'));
+  };
+
+  function requestComposerText(text, meta) {
+    const host = window.__antigravityXSetComposerText;
+    if (typeof host === 'function') {
+      const entry = { ...meta, text };
+      pendingEnhance = entry;
+      // 宿主异常/会话断开时不能一直挂着 pending，否则后续点击会被静默吞掉
+      setTimeout(() => {
+        if (pendingEnhance !== entry) return;
+        pendingEnhance = null;
+        flashEnhance(meta.btn, t('enhanceFailed'));
+      }, 6000);
+      try {
+        host(JSON.stringify({ text }));
+        return;
+      } catch {}
+      pendingEnhance = null;
+    }
+    // 宿主不可用时降级直接改 DOM（textarea 有效；Lexical 类编辑器可能被回滚）
+    if (!setComposerText(findComposerEditor(), text)) {
+      flashEnhance(meta.btn, t('enhanceFailed'));
+      return;
+    }
+    window.__antigravityXComposerTextResult(true);
+  }
+
+  function enhanceComposer(btn) {
+    if (pendingModelEnhance || btn?.dataset.loading === 'true') return;
+    const editor = findComposerEditor();
+    if (!editor) return;
+    const current = getComposerText(editor).trim();
+    if (!current) {
+      flashEnhance(btn, t('enhanceEmpty'));
+      return;
+    }
+    const restore = Boolean(ENHANCE_MEMORY.enhanced)
+      && getComposerText(editor).replace(/\s+/g, '') === ENHANCE_MEMORY.enhanced.replace(/\s+/g, '');
+    if (restore) {
+      requestComposerText(ENHANCE_MEMORY.original, { btn, restore: true });
+      return;
+    }
+    const host = window.__antigravityXEnhancePrompt;
+    if (typeof host !== 'function') {
+      flashEnhance(btn, t('enhanceModelFailed'));
+      return;
+    }
+    const requestId = 'enh-' + Date.now() + '-' + (++enhanceSeq);
+    const entry = {
+      requestId,
+      btn,
+      original: current,
+      timer: setTimeout(() => {
+        if (pendingModelEnhance !== entry) return;
+        pendingModelEnhance = null;
+        setEnhanceLoading(btn, false);
+        flashEnhance(btn, t('enhanceModelFailed'));
+      }, 38000)
+    };
+    pendingModelEnhance = entry;
+    setEnhanceLoading(btn, true);
+    try {
+      host(JSON.stringify({ requestId, text: current, modelId: state.settings.enhanceModel || 'auto' }));
+    } catch {
+      clearTimeout(entry.timer);
+      pendingModelEnhance = null;
+      setEnhanceLoading(btn, false);
+      flashEnhance(btn, t('enhanceModelFailed'));
+    }
+  }
+
+  // 优先插进输入框底部右侧动作区（与 Turbo / 麦克风 / 发送按钮同一行），
+  // 这样对齐、间距、缩放都由宿主自己的 flex 布局负责；结构变化时回退成浮动定位。
+  function findComposerActions(container) {
+    const footer = container.querySelector('.agy-composer-footer');
+    if (!footer) return null;
+    const children = Array.from(footer.children);
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      if (children[i].querySelector('button')) return children[i];
+    }
+    return footer;
+  }
+
+  let enhancePlaceRaf = null;
+  function placeFloatingEnhance(btn, container) {
+    const rect = container.getBoundingClientRect();
+    const width = btn.offsetWidth || 26;
+    const height = btn.offsetHeight || 26;
+    // 设置弹窗等遮罩打开时藏起来，避免按钮浮在弹窗上
+    const overlayOpen = Boolean(document.querySelector('[role="dialog"]'));
+    const visible = !overlayOpen && rect.width > 80 && rect.top > height + 8 && rect.top < window.innerHeight;
+    btn.dataset.hidden = visible ? 'false' : 'true';
+    if (!visible) return;
+    btn.style.left = Math.round(Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width - 6))) + 'px';
+    btn.style.top = Math.round(rect.top - height - 6) + 'px';
+  }
+
+  function mountEnhanceButton(btn, container) {
+    const actions = findComposerActions(container);
+    if (actions) {
+      btn.dataset.mode = 'inline';
+      btn.dataset.hidden = 'false';
+      btn.style.left = '';
+      btn.style.top = '';
+      if (btn.parentElement !== actions || actions.firstElementChild !== btn) {
+        actions.insertBefore(btn, actions.firstElementChild);
+      }
+      return;
+    }
+    btn.dataset.mode = 'floating';
+    if (btn.parentElement !== document.body) document.body.appendChild(btn);
+    placeFloatingEnhance(btn, container);
+  }
+
+  function scheduleEnhancePlace() {
+    const btn = document.getElementById(ENHANCE_BTN_ID);
+    if (!btn || btn.dataset.mode !== 'floating') return;
+    const container = findComposerContainer();
+    if (!container || enhancePlaceRaf) return;
+    enhancePlaceRaf = requestAnimationFrame(() => {
+      enhancePlaceRaf = null;
+      placeFloatingEnhance(btn, container);
+    });
+  }
+
+  function syncEnhancer() {
+    const cfg = state.settings;
+    const container = findComposerContainer();
+    const existing = document.getElementById(ENHANCE_BTN_ID);
+    if (!cfg.masterEnabled || !cfg.enhancePrompt || !container) {
+      existing?.remove();
+      return;
+    }
+    let btn = existing;
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = ENHANCE_BTN_ID;
+      btn.dataset.state = 'idle';
+      btn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">✨</span><span class="agx-enh-tip" role="tooltip"></span>';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        enhanceComposer(btn);
+      });
+      setEnhanceTip(btn, t('enhanceAction'));
+      document.body.appendChild(btn);
+    }
+    if (!enhanceFlashTimer && btn.dataset.loading !== 'true') setEnhanceTip(btn, enhanceDefaultLabel(btn));
+    btn.dataset.empty = getComposerText(findComposerEditor()).trim() ? 'false' : 'true';
+    mountEnhanceButton(btn, container);
+  }
+
+  const onComposerInput = () => {
+    const btn = document.getElementById(ENHANCE_BTN_ID);
+    if (!btn) return;
+    btn.dataset.empty = getComposerText(findComposerEditor()).trim() ? 'false' : 'true';
+  };
+
   function ensureMounted() {
     const cfg = state.settings;
     const settingsBtn = document.querySelector('[data-testid="settings-button"]');
@@ -1274,6 +2204,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       }
     }
     syncBeam();
+    syncEnhancer();
     ensureSettingsEntry();
     maybeAutoCheckUpdate();
   }
@@ -1289,7 +2220,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const scheduleMount = (mutations) => {
     if (Array.isArray(mutations) && mutations.every(m =>
       m.target?.id === WIDGET_ID || m.target?.closest?.('#' + WIDGET_ID) ||
-      m.target?.id === SETTINGS_PANEL_ID || m.target?.closest?.('#' + SETTINGS_PANEL_ID)
+      m.target?.id === SETTINGS_PANEL_ID || m.target?.closest?.('#' + SETTINGS_PANEL_ID) ||
+      m.target?.id === ENHANCE_BTN_ID || m.target?.closest?.('#' + ENHANCE_BTN_ID)
     )) {
       return;
     }
@@ -1303,13 +2235,22 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const observer = new MutationObserver(scheduleMount);
   observer.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('resize', scheduleMount);
+  document.addEventListener('input', onComposerInput, true);
+  document.addEventListener('scroll', scheduleEnhancePlace, true);
 
   window.__antigravityXCleanup = () => {
     observer.disconnect();
     window.removeEventListener('resize', scheduleMount);
+    document.removeEventListener('input', onComposerInput, true);
+    document.removeEventListener('scroll', scheduleEnhancePlace, true);
+    if (enhancePlaceRaf) cancelAnimationFrame(enhancePlaceRaf);
+    enhancePlaceRaf = null;
+    if (enhanceFlashTimer) clearTimeout(enhanceFlashTimer);
+    enhanceFlashTimer = null;
     if (beamRaf) cancelAnimationFrame(beamRaf);
     beamRaf = null;
     document.getElementById(BEAM_CANVAS_ID)?.remove();
+    document.getElementById(ENHANCE_BTN_ID)?.remove();
     document.getElementById(SETTINGS_NAV_ID)?.remove();
     document.getElementById(SETTINGS_PANEL_ID)?.remove();
     document.getElementById(UPDATE_TOAST_ID)?.remove();
@@ -1339,8 +2280,13 @@ class CdpSession {
           await this.send('Runtime.enable');
           await this.send('Runtime.addBinding', { name: '__antigravityXRefresh' });
           await this.send('Runtime.addBinding', { name: '__antigravityXCheckUpdate' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXSaveSettings' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXSetComposerText' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXEnhancePrompt' });
           await this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true });
           this.ready = true;
+          await this.pushSettings();
+          if (latestModels.length) await this.pushModels(latestModels);
           resolve();
         } catch (err) {
           reject(err);
@@ -1362,11 +2308,22 @@ class CdpSession {
           this.onRefreshRequest();
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXCheckUpdate') {
           void handleUpdateRequest(msg.params?.payload, this);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXSaveSettings') {
+          applySettingsFromClient(msg.params?.payload, this);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXSetComposerText') {
+          void applyComposerText(this, msg.params?.payload);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXEnhancePrompt') {
+          void handleEnhancePromptRequest(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.executionContextsCleared') {
+          // 页面重载/导航后上下文被清空，必须重新注入并重新推一次设置（新 origin 的 localStorage 是空的）
           setTimeout(() => {
-            if (!this.closed) {
-              this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true }).catch(() => {});
-            }
+            if (this.closed) return;
+            this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true })
+              .then(() => Promise.all([
+                this.pushSettings(),
+                latestModels.length ? this.pushModels(latestModels) : Promise.resolve()
+              ]))
+              .catch(() => {});
           }, 500);
         }
       });
@@ -1409,9 +2366,237 @@ class CdpSession {
     }).catch(() => {});
   }
 
+  async pushSettings() {
+    if (!this.ready) return;
+    const settings = readHostSettings();
+    if (!settings) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXApplySettings?.(${JSON.stringify(settings)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  async pushModels(models) {
+    if (!this.ready || !Array.isArray(models)) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXModels?.(${JSON.stringify(models)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  async pushEnhanceResult(result) {
+    if (!this.ready || !result) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXEnhanceResult?.(${JSON.stringify(result)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
   close() {
     this.closed = true;
     try { this.ws?.close(); } catch {}
+  }
+}
+
+// Antigravity 的输入框是 Lexical 编辑器：改 DOM/execCommand 会被它回滚，
+// 只有走 CDP 的原生输入通道（selectAll 命令 + Input.insertText）才会被它接受。
+const COMPOSER_LOOKUP = `(() => {
+  const box = document.querySelector('[data-testid="agent-input-box"]');
+  if (!box) return null;
+  const editor = box.matches('textarea, [contenteditable="true"], [role="textbox"]')
+    ? box
+    : box.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
+  return editor || null;
+})()`;
+
+const COMPOSER_FOCUS_EXPR = `(() => {
+  const editor = ${COMPOSER_LOOKUP};
+  if (!editor) return null;
+  editor.focus();
+  return editor.tagName;
+})()`;
+
+const COMPOSER_READ_EXPR = `(() => {
+  const editor = ${COMPOSER_LOOKUP};
+  if (!editor) return '';
+  return editor.tagName === 'TEXTAREA' ? (editor.value || '') : (editor.innerText || '');
+})()`;
+
+function normalizeComposerText(value) {
+  return String(value || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
+}
+
+function hashComposerText(text) {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `${text.length}:${hash}`;
+}
+
+// 宿主可能同时跑多个 sidecar 实例，它们都会收到同一个 binding 回调。
+// 用插件数据目录里的短窗口标记做去重，避免多个进程并发改写或并发请求模型。
+function claimScopedRequest(filename, key, ttlMs = 2000) {
+  const file = join(getPluginDataDir(), filename);
+  const hash = hashComposerText(key);
+  const now = Date.now();
+  try {
+    const previous = JSON.parse(readFileSync(file, 'utf8'));
+    if (previous?.hash === hash && now - (previous.at || 0) < ttlMs) return false;
+  } catch {}
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ hash, at: now }), { encoding: 'utf8' });
+  } catch {}
+  return true;
+}
+
+function claimComposerRequest(text) {
+  return claimScopedRequest('composer-request.json', text, 2000);
+}
+
+async function writeComposerText(session, text) {
+  const tag = (await session.send('Runtime.evaluate', { expression: COMPOSER_FOCUS_EXPR, returnByValue: true }).catch(() => null))?.result?.value;
+  if (!tag) return 'composer not found';
+
+  if (tag === 'TEXTAREA' || tag === 'INPUT') {
+    await session.send('Runtime.evaluate', {
+      expression: `(() => {
+        const editor = ${COMPOSER_LOOKUP};
+        if (!editor) return false;
+        const proto = editor.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(editor, ${JSON.stringify(text)});
+        else editor.value = ${JSON.stringify(text)};
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`,
+      returnByValue: true
+    }).catch(() => {});
+    return null;
+  }
+
+  // Lexical 只认真实输入事件，而且必须先让它在原生点击里重建焦点/选区，
+  // 否则 commands:['selectAll'] 只会选中局部（实测会把中间一段替换掉）。
+  const rect = (await session.send('Runtime.evaluate', {
+    expression: `(() => { const editor = ${COMPOSER_LOOKUP}; if (!editor) return null; const r = editor.getBoundingClientRect(); return JSON.stringify({ x: r.x + r.width / 2, y: r.y + Math.min(r.height / 2, 20) }); })()`,
+    returnByValue: true
+  }).catch(() => null))?.result?.value;
+  if (rect) {
+    const point = JSON.parse(rect);
+    await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 1 }).catch(() => {});
+    await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 0 }).catch(() => {});
+    // 等 Lexical 自己处理完这次原生点击、重建选区后再发按键，否则 selectAll 只作用于旧选区
+    await new Promise((resolve) => setTimeout(resolve, 180));
+  }
+
+  const modifier = process.platform === 'darwin' ? 4 : 2;
+  await session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier, commands: ['selectAll'] }).catch(() => {});
+  await session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }).catch(() => {});
+  await session.send('Input.insertText', { text }).catch(() => {});
+  return null;
+}
+
+async function applyComposerText(session, payload, options = {}) {
+  const notifyResult = options.notifyComposerResult !== false;
+  let text = '';
+  try {
+    text = String(JSON.parse(String(payload || '')).text ?? '');
+  } catch {
+    text = '';
+  }
+  const reply = async (ok) => {
+    if (!notifyResult) return;
+    await session.send('Runtime.evaluate', { expression: `window.__antigravityXComposerTextResult?.(${ok ? 'true' : 'false'})`, returnByValue: true }).catch(() => {});
+  };
+  if (!text) {
+    logLine('enhance: empty text');
+    await reply(false);
+    return false;
+  }
+  if (!claimComposerRequest(text)) {
+    logLine('enhance: duplicate request from another sidecar instance, skipped');
+    return true;
+  }
+
+  const expected = normalizeComposerText(text);
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const error = await writeComposerText(session, text);
+    if (error) {
+      logLine(`enhance: ${error}`);
+      break;
+    }
+    const actual = normalizeComposerText((await session.send('Runtime.evaluate', { expression: COMPOSER_READ_EXPR, returnByValue: true }).catch(() => null))?.result?.value || '');
+    if (actual === expected) {
+      await reply(true);
+      return true;
+    }
+    logLine(`enhance: verify mismatch on attempt ${attempt} (wanted ${expected.length} chars, got ${actual.length})`);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  await reply(false);
+  return false;
+}
+
+async function handleEnhancePromptRequest(session, payload) {
+  let req;
+  try {
+    req = JSON.parse(String(payload || ''));
+  } catch {
+    return;
+  }
+  const requestId = String(req?.requestId || '').trim();
+  const text = String(req?.text || '').trim();
+  const modelId = String(req?.modelId || 'auto').trim();
+  if (!requestId || !text) {
+    await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+    return;
+  }
+  if (!claimScopedRequest('enhance-request.json', requestId, 15000)) {
+    return;
+  }
+  try {
+    if (!latestModels.length) {
+      latestModels = await fetchAvailableModels().catch(() => []);
+      if (latestModels.length) {
+        for (const s of sessions.values()) void s.pushModels(latestModels);
+      }
+    }
+    const chosen = resolveEnhanceModel(modelId, latestModels);
+    const data = await callLanguageServer('GetModelResponse', {
+      prompt: text,
+      model: chosen.model,
+      systemPrompt: ENHANCE_SYSTEM_PROMPT
+    }, 35000);
+    const enhanced = cleanEnhancedOutput(data?.response);
+    if (!enhanced) {
+      logLine(`enhance: empty model response from ${chosen.id}`);
+      await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+      return;
+    }
+    const wrote = await applyComposerText(session, JSON.stringify({ text: enhanced }), { notifyComposerResult: false });
+    if (!wrote) {
+      await session.pushEnhanceResult({ ok: false, requestId, reason: 'composer' });
+      return;
+    }
+    await session.pushEnhanceResult({ ok: true, requestId, original: text, enhanced, modelId: chosen.id });
+  } catch (err) {
+    logLine(`enhance model failed: ${err?.message || err}`);
+    await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+  }
+}
+
+function applySettingsFromClient(payload, source) {
+  let patch;
+  try {
+    patch = JSON.parse(String(payload || ''));
+  } catch {
+    logLine('settings payload ignored: invalid JSON');
+    return;
+  }
+  const saved = writeHostSettings(patch);
+  if (!saved) return;
+  for (const session of sessions.values()) {
+    if (session === source) continue;
+    void session.pushSettings();
   }
 }
 
@@ -1431,13 +2616,19 @@ async function handleUpdateRequest(kind, session) {
 
 const sessions = new Map();
 let latestQuota = null;
+let latestModels = [];
 let refreshing = false;
 
 async function refreshAndBroadcast() {
   if (refreshing) return;
   refreshing = true;
   try {
-    latestQuota = await fetchAllQuotas();
+    const [quota, models] = await Promise.all([
+      fetchAllQuotas(),
+      fetchAvailableModels().catch(() => latestModels)
+    ]);
+    latestQuota = quota;
+    if (Array.isArray(models) && models.length) latestModels = models;
   } catch (err) {
     latestQuota = { ok: false, error: err?.message || 'Fetch failed', updatedAt: Date.now() };
   } finally {
@@ -1445,19 +2636,28 @@ async function refreshAndBroadcast() {
   }
   for (const session of sessions.values()) {
     await session.pushQuota(latestQuota);
+    if (latestModels.length) await session.pushModels(latestModels);
   }
 }
 
 async function syncTargets() {
+  const portFile = getActivePortFile();
   const port = readDebugPort();
-  if (!port) return;
+  if (!port) {
+    logPortState(`CDP unavailable: ${portFile} missing or invalid (app not started with --remote-debugging-port)`);
+    return false;
+  }
   let targets;
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-    if (!res.ok) return;
+    if (!res.ok) {
+      logPortState(`CDP port ${port} responded HTTP ${res.status}`);
+      return false;
+    }
     targets = await res.json();
-  } catch {
-    return;
+  } catch (err) {
+    logPortState(`CDP port ${port} unreachable: ${err?.message || err}`);
+    return false;
   }
 
   const validTargets = (Array.isArray(targets) ? targets : []).filter(t =>
@@ -1465,6 +2665,10 @@ async function syncTargets() {
     t?.webSocketDebuggerUrl &&
     /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(t.url || '')
   );
+  if (validTargets.length > 0) {
+    lastLoggedPortState = `CDP ready on port ${port}`;
+    markRelaunchSuccess();
+  }
   const validIds = new Set(validTargets.map(t => t.id));
 
   for (const [id, session] of sessions.entries()) {
@@ -1482,23 +2686,42 @@ async function syncTargets() {
     sessions.set(t.id, session);
     session.connect()
       .then(() => {
+        logLine(`injected into ${t.url} (target ${t.id})`);
         if (latestQuota) return session.pushQuota(latestQuota);
       })
-      .catch(() => {
+      .catch((err) => {
+        logLine(`injection failed for ${t.url}: ${err?.message || err}`);
         session.close();
         sessions.delete(t.id);
       });
   }
+  return true;
 }
 
 async function main() {
+  logLine(`sidecar started: version ${WIDGET_VERSION}, pid ${process.pid}, node ${process.version}, cwd ${process.cwd()}`);
+  seedSettingsDefaults();
   await refreshAndBroadcast();
-  await syncTargets();
+  let cdpReady = await syncTargets();
+  if (!cdpReady) {
+    await new Promise(resolve => setTimeout(resolve, COLD_START_GRACE_MS));
+    cdpReady = await syncTargets();
+    if (!cdpReady) {
+      maybeAutoRelaunchWithDebugPort();
+    }
+  }
   setInterval(() => { void syncTargets(); }, POLL_TARGETS_MS);
   setInterval(() => { void refreshAndBroadcast(); }, POLL_QUOTA_MS);
 }
 
+process.on('uncaughtException', (err) => {
+  logLine(`uncaughtException: ${err?.stack || err?.message || err}`);
+});
+process.on('unhandledRejection', (err) => {
+  logLine(`unhandledRejection: ${err?.stack || err?.message || err}`);
+});
 process.on('SIGTERM', () => {
+  logLine('SIGTERM received, closing sessions');
   for (const s of sessions.values()) s.close();
   process.exit(0);
 });

@@ -13,6 +13,7 @@ A lightweight, zero-dependency **Antigravity 2.0** plugin that displays **Gemini
 - **AI Working Composer Glow**: Smoothly animates a full-gradient glowing arc around the chat input box while the AI is working, and fades out cleanly with zero idle CPU usage. Supports 4 palettes: `Stellar`, `Glacier`, `Sunset`, and `Cyber`.
 - **Native Settings Entrypoint**: Injects an **AntigravityX** tab directly into Antigravity's Settings dialog (`Settings` -> `AntigravityX`, or click the `⚙` icon on the card).
 - **Bilingual UI (EN / ZH)**: Supports System auto-detection, English, and Simplified Chinese (`简体中文`).
+- **Enhanced Prompt (✨)**: A one-click icon button in the composer toolbar that calls an Antigravity built-in model to refine your draft into a clear, structured prompt (selectable in Settings). Click again to restore the original.
 - **Zero Dependencies**: Powered purely by Node.js 22+ built-in `fetch` and `WebSocket` over Antigravity's local Language Server RPC and CDP.
 
 ## Screenshots
@@ -28,7 +29,7 @@ A lightweight, zero-dependency **Antigravity 2.0** plugin that displays **Gemini
 
 ## Requirements
 
-- **Antigravity 2.0** (running with `DevToolsActivePort` / `--remote-debugging-port`)
+- **Antigravity 2.0** (on cold start without a debug port, the plugin automatically relaunches once with `--remote-debugging-port=0` and built-in loop protection)
 - **Node.js 22+** (or Antigravity's bundled `agy-node`)
 
 ## Installation
@@ -54,6 +55,25 @@ Open Antigravity **Settings** -> **AntigravityX** (or click `⚙` on the bottom-
 4. **Working Composer Glow**:
    - Toggle on/off
    - Palette selection: `Stellar`, `Glacier`, `Sunset`, `Cyber`
+5. **Enhanced Prompt** (on by default): an icon-only `✨` button in the composer toolbar (hover for its label) calls the selected Antigravity built-in model (`Auto` or any available model in Settings) to optimize your draft; click again to restore.
+6. **Updates**:
+   - `Check for updates` button, plus auto-check every 6 hours
+   - A new version is announced once; `Update now` rewrites the installed plugin, and Antigravity picks it up after restart
+
+## Troubleshooting after restart
+
+The plugin needs CDP injection: **Antigravity must be started with `--remote-debugging-port`**, otherwise `DevToolsActivePort` is missing and the sidecar can read quotas but never inject the card.
+
+```bash
+./verify.sh
+```
+
+It checks installed files/version, `plugins[antigravity-x]`, `DevToolsActivePort` + `/json/list`, `settings.json` / `relaunch-state.json`, and prints the tail of `run.log`.
+
+- Log: `~/.gemini/antigravity/plugin_data/antigravity-x/run.log`
+- Settings: `~/.gemini/antigravity/plugin_data/antigravity-x/settings.json` (the renderer origin changes on every launch, so `localStorage` is not durable — the sidecar owns the copy)
+- Relaunch guard: `~/.gemini/antigravity/plugin_data/antigravity-x/relaunch-state.json` (delete it to allow one more auto relaunch)
+- Disable auto relaunch: `ANTIGRAVITY_X_NO_AUTO_RELAUNCH=1`, then start manually with `open -a Antigravity --args --remote-debugging-port=0`
 
 ## Uninstall
 
