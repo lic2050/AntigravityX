@@ -35,6 +35,9 @@
 ### 原生设置面板 · 输入框
 ![设置面板 - 输入框](assets/screenshots/settings-composer.png)
 
+### 原生设置面板 · 通用与更新
+![设置面板 - 通用](assets/screenshots/settings-general.png)
+
 ## 环境要求
 
 - **Antigravity 2.0**（冷启动未检测到调试端口时，插件会自动带 `--remote-debugging-port=0` 重启一次启用调试端口，内置防循环保护）

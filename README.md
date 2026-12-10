@@ -35,6 +35,9 @@ A lightweight, zero-dependency **Antigravity 2.0** plugin that displays **Gemini
 ### Native Settings Panel — Composer Tab
 ![Settings Panel - Composer](assets/screenshots/settings-composer.png)
 
+### Native Settings Panel — General & Updates Tab
+![Settings Panel - General](assets/screenshots/settings-general.png)
+
 ## Requirements
 
 - **Antigravity 2.0** (on cold start without a debug port, the plugin automatically relaunches once with `--remote-debugging-port=0` and built-in loop protection)
