@@ -11,6 +11,39 @@ version_of() {
   sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1
 }
 
+# 运行时解析参考 Powertools：优先系统 node（>=22），否则回退到 Antigravity 自带 agy-node。
+# 宿主本身就是用 agy-node 跑 sidecar，所以没装 node 的机器也能挂载。
+node_ok() {
+  [ -x "$1" ] || command -v "$1" >/dev/null 2>&1 || return 1
+  [ "$("$1" -p 'Number(process.versions.node.split(".")[0])>=22' 2>/dev/null)" = "true" ]
+}
+
+if [ "${1-}" = '--uninstall' ]; then
+  rm -rf "${DEST_DIR}" "${DATA_DIR}"
+  echo "已卸载 AntigravityX："
+  echo "  插件目录: ${DEST_DIR}"
+  echo "  数据目录: ${DATA_DIR}"
+  echo "重新打开 Antigravity 生效。"
+  exit 0
+fi
+
+case "$(uname -s)" in
+  Darwin) EMBEDDED_NODE="${ANTIGRAVITY_USER_DATA_DIR:-${HOME}/Library/Application Support/Antigravity}/bin/agy-node" ;;
+  *) EMBEDDED_NODE="${ANTIGRAVITY_USER_DATA_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/Antigravity}/bin/agy-node" ;;
+esac
+
+NODE=''
+if node_ok node; then
+  NODE=node
+elif node_ok "${EMBEDDED_NODE}"; then
+  NODE="${EMBEDDED_NODE}"
+fi
+
+if [ -z "${NODE}" ]; then
+  echo "错误: 需要 Node.js 22+ 或先启动一次 Antigravity（自带 agy-node）" >&2
+  exit 1
+fi
+
 VERSION=$(version_of "${SRC_DIR}/plugin.json")
 if [ -z "${VERSION}" ]; then
   echo "错误: 无法从 plugin.json 读取版本号" >&2
@@ -38,7 +71,7 @@ done
 # 安装后必须清掉旧的自动重启状态，否则上一次的 gaveUp / 尝试次数会继续压制新版本
 rm -f "${DATA_DIR}/relaunch-state.json"
 
-node --check "${DEST_DIR}/sidecars/quota-bar/main.mjs"
+"${NODE}" --check "${DEST_DIR}/sidecars/quota-bar/main.mjs"
 
 # 在宿主配置里显式启用插件（只补 plugins.antigravity-x.enabled，不动其它字段）。
 # 宿主运行时会用内存态整份重写 config.json，把外部写入的未知键抹掉，所以必须在应用退出后写。
@@ -50,8 +83,8 @@ app_running() {
 if app_running; then
   echo "提示: Antigravity 正在运行，跳过 config.json 写入（退出时会被覆盖）。"
   echo "      如需写入启用标记，请 Cmd+Q 退出应用后重新执行本脚本。"
-elif command -v node >/dev/null 2>&1; then
-  node -e '
+else
+  "${NODE}" -e '
 const fs = require("fs");
 const path = require("path");
 const configDir = process.argv[1];
@@ -71,8 +104,6 @@ if (JSON.stringify(prev) === JSON.stringify(next)) {
   console.log("已写入启用标记: plugins[antigravity-x].enabled = true（原文件备份为 config.json.bak）");
 }
 ' "${CONFIG_DIR}"
-else
-  echo "警告: 未找到 node，跳过自动启用，请手动在 config.json 的 plugins.antigravity-x 写入 {\"enabled\": true}" >&2
 fi
 
 echo ""

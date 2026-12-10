@@ -66,7 +66,37 @@ else
   echo "         正常情况插件会自动带该参数重启一次应用；若反复失败请查看下方 run.log"
 fi
 
-echo "== 4. 插件状态文件 =="
+echo "== 4. 前端挂载状态 =="
+node -e '
+const fs = require("fs");
+const portFile = process.argv[1];
+let port = null;
+try { port = Number(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0].trim()); } catch {}
+if (!Number.isInteger(port) || port < 1) { console.log("  [WARN] 读不到调试端口，跳过挂载探测"); process.exit(0); }
+const probe = `(() => { const s = globalThis.__antigravityXState; return { version: s && typeof s.version === "string" ? s.version : null, ready: document.readyState, card: !!document.getElementById("antigravity-x-card"), pending: !!globalThis.__antigravityXMountPending, href: String(location.href || "").slice(0, 80) }; })()`;
+(async () => {
+  const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json();
+  const pages = list.filter(t => t.type === "page" && /^https?:\/\/(127\.0\.0\.1|localhost)/.test(t.url || ""));
+  const hub = pages.find(t => { try { const p = new URL(t.url).pathname; return p === "/" || p.startsWith("/c/"); } catch { return false; } }) || pages[0];
+  if (!hub) { console.log("  [FAIL] 没有可探测的主窗口页面"); process.exit(1); }
+  const ws = new WebSocket(hub.webSocketDebuggerUrl);
+  const result = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 5000);
+    ws.addEventListener("open", () => ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: probe, returnByValue: true } })));
+    ws.addEventListener("message", (e) => { const m = JSON.parse(String(e.data)); if (m.id === 1) { clearTimeout(timer); resolve(m.result?.result?.value || null); } });
+    ws.addEventListener("error", () => { clearTimeout(timer); resolve(null); });
+  });
+  try { ws.close(); } catch {}
+  if (!result) { console.log("  [FAIL] 无法在主窗口执行探测表达式"); process.exit(1); }
+  console.log("  [INFO] 页面: " + result.href);
+  if (result.version) console.log("  [OK]   前端脚本已挂载，版本 " + result.version + (result.card ? "（额度卡片存在）" : "（卡片按设置隐藏）"));
+  else { console.log("  [FAIL] 前端脚本未挂载：__antigravityXState 不存在"); process.exit(1); }
+  if (result.pending) console.log("  [WARN] 常驻脚本仍在等待 DOMContentLoaded");
+})();
+' "${PORT_FILE}"
+[ $? -eq 0 ] || fail=$((fail + 1))
+
+echo "== 5. 插件状态文件 =="
 if [ -f "${DATA_DIR}/relaunch-state.json" ]; then
   echo "  [INFO] relaunch-state.json:"
   sed 's/^/         /' "${DATA_DIR}/relaunch-state.json"
@@ -79,7 +109,7 @@ else
   warn "还没有 settings.json（首次修改设置后生成）"
 fi
 
-echo "== 5. 运行日志（最近 15 行）=="
+echo "== 6. 运行日志（最近 15 行）=="
 if [ -f "${DATA_DIR}/run.log" ]; then
   tail -n 15 "${DATA_DIR}/run.log" | sed 's/^/  /'
 else

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -190,7 +190,13 @@ function writeHostSettings(patch) {
 
 // 渲染进程默认值变更（例如 enhancePrompt 由关改开）覆盖不了 localStorage 里的旧缓存，
 // 因此缺失键由 sidecar 落盘一次，页面每次注入都能拿到权威值。
-const HOST_SETTING_SEEDS = { enhancePrompt: true };
+const HOST_SETTING_SEEDS = {
+  enhancePrompt: true,
+  cardTheme: 'plain',
+  panelStyle: 'tab',
+  skillBarEnabled: true,
+  composerSkills: ['ponytail']
+};
 
 function seedSettingsDefaults() {
   const current = readHostSettings() || {};
@@ -201,6 +207,154 @@ function seedSettingsDefaults() {
   if (Object.keys(missing).length === 0) return;
   writeHostSettings(missing);
   logLine('seeded default settings: ' + Object.keys(missing).join(', '));
+}
+
+// --- Skill 开关（宿主侧） ---
+// Antigravity 没有公开的 skill 启停接口，而且运行时会用内存态整份重写 config.json，
+// 外部写进去的 enabled 标记会被抹掉。所以启停只做一件事：把目录在 live / stash 之间搬移，
+// 任何加载器（扫 config/skills 与 config/plugins）看到的都是"这个 skill 不存在"。
+// 符号链接用 rename 搬的是链接本身，不会动 ~/.cc-switch 里的源仓库。
+const SKILL_HOME = join(homedir(), '.gemini', 'config');
+const SKILL_DIRS = {
+  skill: { live: join(SKILL_HOME, 'skills'), stash: join(SKILL_HOME, 'skills.disabled') },
+  plugin: { live: join(SKILL_HOME, 'plugins'), stash: join(SKILL_HOME, 'plugins.disabled') }
+};
+// 关掉自己等于自断手脚；纯 sidecar 插件不影响模型行为，也不进列表
+const SKILL_EXCLUDE = new Set(['antigravity-x', 'gemini-quota', 'swarm']);
+
+function safeReaddir(dir) {
+  try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+}
+
+function readFrontmatter(file) {
+  try {
+    const raw = readFileSync(file, 'utf8').slice(0, 4000);
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    return fm ? fm[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+function readSkillDescription(dir) {
+  const fm = readFrontmatter(join(dir, 'SKILL.md'));
+  if (!fm) return '';
+  const lines = fm.split(/\r?\n/);
+  const idx = lines.findIndex(line => /^description:/.test(line));
+  if (idx < 0) return '';
+  const inline = lines[idx].replace(/^description:\s*/, '').trim();
+  // description 常写成 YAML 块标量（description: >），此时取下面缩进的正文
+  if (inline && !/^[>|][+-]?$/.test(inline)) {
+    return inline.replace(/^['"]|['"]$/g, '').slice(0, 140);
+  }
+  const block = [];
+  for (let i = idx + 1; i < lines.length; i += 1) {
+    if (/^\S/.test(lines[i])) break;
+    if (lines[i].trim()) block.push(lines[i].trim());
+  }
+  return block.join(' ').replace(/^['"]|['"]$/g, '').slice(0, 140);
+}
+
+function readPluginDescription(dir) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8'));
+    return String(manifest.displayName || manifest.description || '').slice(0, 140);
+  } catch {
+    return '';
+  }
+}
+
+// 宿主自己的插件开关状态只在 config.json 里（本插件不碰它，只读来做过滤）
+function readDisabledPlugins() {
+  try {
+    const cfg = JSON.parse(readFileSync(join(SKILL_HOME, 'config.json'), 'utf8'));
+    const plugins = cfg?.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {};
+    return new Set(Object.entries(plugins)
+      .filter(([, value]) => value && value.enabled === false)
+      .map(([name]) => name));
+  } catch {
+    return new Set();
+  }
+}
+
+function collectSkillSources() {
+  const out = [];
+  const disabledPlugins = readDisabledPlugins();
+  for (const kind of ['skill', 'plugin']) {
+    for (const enabled of [true, false]) {
+      const root = enabled ? SKILL_DIRS[kind].live : SKILL_DIRS[kind].stash;
+      for (const ent of safeReaddir(root)) {
+        const name = ent.name;
+        if (!name || name.startsWith('.') || SKILL_EXCLUDE.has(name)) continue;
+        const abs = join(root, name);
+        if (kind === 'skill') {
+          if (!existsSync(join(abs, 'SKILL.md'))) continue;
+          out.push({ kind, name, enabled, description: readSkillDescription(abs) });
+          continue;
+        }
+        // 插件只有带 rules/ 或 skills/ 才会影响模型行为，纯 sidecar 插件不列
+        const hasRules = existsSync(join(abs, 'rules'));
+        const hasSkills = existsSync(join(abs, 'skills'));
+        if (!hasRules && !hasSkills) continue;
+        // 带 sidecar 的插件搬目录会把正在跑的进程变成孤儿，直接不提供开关
+        if (existsSync(join(abs, 'sidecars'))) continue;
+        // 宿主里已经显式关掉的插件不在列表里重复出现
+        if (disabledPlugins.has(name)) continue;
+        out.push({ kind, name, enabled, description: readPluginDescription(abs) });
+      }
+    }
+  }
+  return out;
+}
+
+// 同名来源合并成一个开关：ponytail 既有插件（rules + 6 个 skill）又有 config/skills 里的链接，
+// 用户要的"关掉 PonyTail"必须一次把两处都关掉，否则 rules 还在继续注入。
+function listSkillUnits() {
+  const byName = new Map();
+  for (const src of collectSkillSources()) {
+    const unit = byName.get(src.name) || {
+      id: src.name,
+      name: src.name,
+      enabled: false,
+      kinds: [],
+      description: '',
+      sources: []
+    };
+    unit.sources.push(src);
+    if (!unit.kinds.includes(src.kind)) unit.kinds.push(src.kind);
+    if (src.enabled) unit.enabled = true;
+    if (!unit.description && src.description) unit.description = src.description;
+    byName.set(src.name, unit);
+  }
+  return [...byName.values()].sort((a, b) => (a.enabled === b.enabled
+    ? a.name.localeCompare(b.name)
+    : a.enabled ? -1 : 1));
+}
+
+function setSkillUnitEnabled(id, enabled) {
+  const name = String(id || '').trim();
+  if (!name || name.includes('/') || name.includes('..')) return { ok: false, error: 'invalid id' };
+  const unit = listSkillUnits().find(u => u.id === name);
+  if (!unit) return { ok: false, error: 'not found' };
+  const moved = [];
+  const failed = [];
+  for (const src of unit.sources) {
+    if (src.enabled === enabled) continue;
+    const from = join(enabled ? SKILL_DIRS[src.kind].stash : SKILL_DIRS[src.kind].live, name);
+    const to = join(enabled ? SKILL_DIRS[src.kind].live : SKILL_DIRS[src.kind].stash, name);
+    if (!existsSync(from)) { failed.push(`${src.kind}:missing`); continue; }
+    // 两边同时存在时绝不覆盖：宁可报错让用户手工合并，也不能丢掉一份 skill
+    if (existsSync(to)) { failed.push(`${src.kind}:exists`); continue; }
+    try {
+      mkdirSync(dirname(to), { recursive: true });
+      renameSync(from, to);
+      moved.push(src.kind);
+    } catch (err) {
+      failed.push(`${src.kind}:${err?.code || 'error'}`);
+    }
+  }
+  logLine(`skill: ${name} -> ${enabled ? 'on' : 'off'} (moved ${moved.join(',') || 'none'}; failed ${failed.join(',') || 'none'})`);
+  return { ok: failed.length === 0, moved, failed, units: listSkillUnits() };
 }
 
 function buildCleanChildEnv() {
@@ -649,7 +803,24 @@ async function fetchAllQuotas() {
 // 注入到 Antigravity Electron 渲染进程的前端脚本（幂等、防重复挂载、支持中英双语、设置页入口与流光动画）
 const INJECTED_CLIENT_SCRIPT = `(() => {
   const VERSION = ${JSON.stringify(WIDGET_VERSION)};
-  if (window.__antigravityXState && window.__antigravityXState.version === VERSION) {
+  const cmpVersion = (a, b) => {
+    const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i += 1) {
+      const d = (pa[i] || 0) - (pb[i] || 0);
+      if (d) return d;
+    }
+    return 0;
+  };
+  const previous = window.__antigravityXState;
+  // 页面里记录的最新版本比本脚本新：说明这是历史版本残留的常驻脚本，直接退出，
+  // 否则每更新一次版本就会多一份旧脚本在新文档里抢着挂载旧界面。
+  try {
+    const newest = localStorage.getItem('antigravity-x-boot-version') || '';
+    if (newest && cmpVersion(VERSION, newest) < 0) return true;
+  } catch {}
+  // 同版本或页面里已经是更新的版本：直接退出，避免旧脚本把新界面"降级"回去
+  if (previous && typeof previous.version === 'string' && cmpVersion(previous.version, VERSION) >= 0) {
     return true;
   }
   if (typeof window.__antigravityXCleanup === 'function') {
@@ -658,6 +829,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   if (typeof window.__geminiQuotaCleanup === 'function') {
     try { window.__geminiQuotaCleanup(); } catch {}
     delete window.__geminiQuotaCleanup;
+  }
+  // 旧版本留下的卡片节点要整块销毁：它的监听器属于旧逻辑，留着会和新逻辑打架
+  if (previous && previous.version !== VERSION) {
+    document.getElementById('antigravity-x-card')?.remove();
   }
   // 旧版残留节点无条件清理：旧脚本可能未导出 cleanup 或已提前退出
   ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel']
@@ -672,6 +847,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const LEGACY_SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
   const UPDATE_TOAST_ID = 'antigravity-x-update-toast';
   const ENHANCE_BTN_ID = 'antigravity-x-enhance-btn';
+  const SKILL_BAR_ID = 'antigravity-x-skill-bar';
   const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
   const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
   const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -700,9 +876,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       quotaDesc: '在左下角设置按钮上方显示模型 5 小时与本周剩余额度。',
       quotaScopeLabel: '额度显示范围',
       quotaScopeDesc: '选择仅显示 Gemini 或同时显示 Claude / GPT 额度。',
+      claudeScopeLabel: 'Claude 显示方式',
+      claudeScopeDesc: '选择同时显示 Claude / GPT，或仅显示 Gemini（可悬停查看）。',
       modeGemini: '只显示 Gemini',
       modeAll: '显示全部',
       hoverThirdParty: '鼠标悬停时显示 Claude 和 GPT 额度',
+      panelStyleLabel: '面板样式',
+      panelStyleDesc: 'Tab 切换用标签分别查看 Gemini 与 Claude；同时显示沿用旧版布局。',
+      panelStyleTab: 'Tab 切换',
+      panelStyleClassic: '同时显示',
+      cardThemeLabel: '卡片背景',
+      cardThemeDesc: '选择额度卡片的背景风格，切换即时生效。',
+      cardThemePlain: '素光',
+      cardThemeAurora: '极光',
+      cardThemeNeon: '霓虹夜色',
+      cardThemeGlass: '极光玻璃',
+      cardThemeCoral: '暖阳珊瑚',
+      cardThemeGrid: '科技点阵',
       beamLabel: '工作时输入框流光',
       beamDesc: 'AI 运行时沿输入框外框平滑旋转流光光环，空闲时淡出零占用。',
       beamSpeedLabel: '流光速度',
@@ -738,7 +928,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       enhanceEmpty: '先在输入框写点内容',
       enhanceDone: '已增强，再次点击还原',
       enhanceFailed: '写入输入框失败，请重试',
-      enhanceModelFailed: '模型优化失败，请重试'
+      enhanceModelFailed: '模型优化失败，请重试',
+      skillBarLabel: '输入框 Skill 开关',
+      skillBarDesc: '在聊天输入框下方显示 skill 开关，随时启停 PonyTail 这类会改变写码风格的规则。',
+      skillListLabel: '已添加的开关',
+      skillListDesc: '这些会显示在输入框下方；点「添加」扫描并选择要加入的 skill。',
+      skillAdd: '添加',
+      skillRemove: '移除',
+      skillScanning: '扫描中…',
+      skillPickerEmpty: '没有可添加的 skill',
+      skillKindPlugin: '插件',
+      skillKindSkill: '技能',
+      skillOn: '已启用',
+      skillOff: '已关闭',
+      skillEmpty: '还没有添加任何 skill',
+      skillHint: '启停通过搬移 skill 目录实现，立即对新会话生效；已经开始的对话可能仍带着旧规则。',
+      skillPending: '切换中…',
+      skillFailed: '切换失败，请重试'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -763,9 +969,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       quotaDesc: 'Display 5-hour and weekly remaining quota above the bottom-left settings button.',
       quotaScopeLabel: 'Quota Scope',
       quotaScopeDesc: 'Show Gemini only, or include Claude / GPT quotas.',
+      claudeScopeLabel: 'Claude Display',
+      claudeScopeDesc: 'Show Claude / GPT alongside Gemini, or Gemini only (with optional hover).',
       modeGemini: 'Gemini Only',
       modeAll: 'Show All',
       hoverThirdParty: 'Show Claude & GPT on hover',
+      panelStyleLabel: 'Panel Style',
+      panelStyleDesc: 'Tab Switch shows Gemini and Claude on separate tabs; Show All keeps the classic layout.',
+      panelStyleTab: 'Tab Switch',
+      panelStyleClassic: 'Show All',
+      cardThemeLabel: 'Card Background',
+      cardThemeDesc: 'Choose the quota card surface style. Changes apply instantly.',
+      cardThemePlain: 'Soft Glow',
+      cardThemeAurora: 'Aurora',
+      cardThemeNeon: 'Neon Night',
+      cardThemeGlass: 'Aurora Glass',
+      cardThemeCoral: 'Warm Coral',
+      cardThemeGrid: 'Tech Grid',
       beamLabel: 'Working Composer Glow',
       beamDesc: 'Smoothly animate a glowing border around the input box while AI is working.',
       beamSpeedLabel: 'Glow Speed',
@@ -801,7 +1021,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       enhanceEmpty: 'Type something in the composer first',
       enhanceDone: 'Enhanced. Click again to restore',
       enhanceFailed: 'Could not update the composer, please retry',
-      enhanceModelFailed: 'Model enhancement failed, please retry'
+      enhanceModelFailed: 'Model enhancement failed, please retry',
+      skillBarLabel: 'Composer skill switches',
+      skillBarDesc: 'Show skill toggles under the chat composer to switch rules like PonyTail on or off anytime.',
+      skillListLabel: 'Added switches',
+      skillListDesc: 'These appear under the composer. Hit Add to scan and pick a skill.',
+      skillAdd: 'Add',
+      skillRemove: 'Remove',
+      skillScanning: 'Scanning…',
+      skillPickerEmpty: 'Nothing left to add',
+      skillKindPlugin: 'Plugin',
+      skillKindSkill: 'Skill',
+      skillOn: 'On',
+      skillOff: 'Off',
+      skillEmpty: 'No skill added yet',
+      skillHint: 'Toggling moves the skill folder, effective for new sessions; a running conversation may keep the old rules.',
+      skillPending: 'Switching…',
+      skillFailed: 'Switch failed, please retry'
     }
   };
 
@@ -812,18 +1048,33 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     { id: 'cyber', labelKey: 'paletteCyber', colors: ['#00f5d4', '#00bbf9', '#9b5de5', '#f15bb5'] }
   ];
 
+  // 卡片背景主题：与 design/quota-panel-bg-concepts.html 的 1~6 号方案一一对应。
+  // 每个主题只是一组 CSS 变量（见样式表里的 [data-theme="..."] 规则），切换时无需重建 DOM。
+  const CARD_THEMES = [
+    { id: 'plain', labelKey: 'cardThemePlain', preview: 'linear-gradient(150deg,#f3f5fa,#e5e9f1)' },
+    { id: 'aurora', labelKey: 'cardThemeAurora', preview: 'linear-gradient(135deg,#dfe2ff,#dff3ef)' },
+    { id: 'neon', labelKey: 'cardThemeNeon', preview: 'linear-gradient(150deg,#232744,#15182c)' },
+    { id: 'glass', labelKey: 'cardThemeGlass', preview: 'linear-gradient(135deg,rgba(150,150,255,.9),rgba(150,225,205,.9))' },
+    { id: 'coral', labelKey: 'cardThemeCoral', preview: 'linear-gradient(146deg,#fff0e6,#ffd9cc)' },
+    { id: 'grid', labelKey: 'cardThemeGrid', preview: 'radial-gradient(circle,#8fa2c4 1px,transparent 1.2px) 0 0/6px 6px,linear-gradient(135deg,#f7f9fd,#e7edf7)' }
+  ];
+
   const DEFAULT_SETTINGS = {
     masterEnabled: true,
     language: 'auto', // 'auto' | 'zh' | 'en'
     showQuota: true,
     quotaMode: 'all', // 'gemini' | 'all'
     hoverShowThirdParty: true,
+    cardTheme: 'plain', // 见 CARD_THEMES
+    panelStyle: 'tab', // 'tab'（新：Gemini/Claude 分段切换）| 'classic'（旧：同时显示）
     beamEnabled: true,
     beamSpeed: 1.0,
     beamPalette: 'stellar',
     autoCheckUpdate: true,
     enhancePrompt: true,
-    enhanceModel: 'auto'
+    enhanceModel: 'auto',
+    skillBarEnabled: true,
+    composerSkills: ['ponytail']
   };
 
   function resolveLang(langSetting) {
@@ -845,6 +1096,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       showQuota: source.showQuota !== false,
       quotaMode: source.quotaMode === 'gemini' ? 'gemini' : 'all',
       hoverShowThirdParty: source.hoverShowThirdParty !== false,
+      cardTheme: CARD_THEMES.some(th => th.id === source.cardTheme) ? source.cardTheme : 'plain',
+      panelStyle: source.panelStyle === 'classic' ? 'classic' : 'tab',
       beamEnabled: source.beamEnabled !== false,
       beamSpeed: typeof source.beamSpeed === 'number' && Number.isFinite(source.beamSpeed)
         ? Math.max(0.3, Math.min(2.5, Math.round(source.beamSpeed * 10) / 10))
@@ -853,7 +1106,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       autoCheckUpdate: source.autoCheckUpdate !== false,
       // 缺省即开启：老配置文件里没有这个键时也应显示按钮
       enhancePrompt: source.enhancePrompt !== false,
-      enhanceModel: typeof source.enhanceModel === 'string' && source.enhanceModel.trim() ? source.enhanceModel.trim() : 'auto'
+      enhanceModel: typeof source.enhanceModel === 'string' && source.enhanceModel.trim() ? source.enhanceModel.trim() : 'auto',
+      skillBarEnabled: source.skillBarEnabled !== false,
+      // 空数组是合法值（用户把显示项全删了），只有"压根没这个键"才回落到默认
+      composerSkills: Array.isArray(source.composerSkills)
+        ? [...new Set(source.composerSkills
+          .filter(n => typeof n === 'string' && n.trim())
+          .map(n => n.trim()))]
+        : [...DEFAULT_SETTINGS.composerSkills]
     };
   }
 
@@ -910,62 +1170,341 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   style.textContent = \`
     #gemini-quota-widget { display: none !important; }
     #\${WIDGET_ID} {
+      /* 主题变量：默认值沿用宿主变量，[data-theme] 规则会整体覆盖 */
+      --agx-surface: var(--card, rgba(128, 128, 128, 0.06));
+      --agx-edge: var(--border, rgba(128, 128, 128, 0.22));
+      --agx-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+      --agx-ink: var(--foreground, inherit);
+      --agx-ink-2: var(--muted-foreground, rgba(140, 140, 140, 0.9));
+      --agx-divider: var(--border, rgba(128, 128, 128, 0.2));
+      --agx-track-bg: color-mix(in srgb, var(--foreground, #000) 9%, transparent);
+      --agx-track-shadow: none;
+      --agx-fill-shadow: none;
+      --agx-radius: 9px;
+      --agx-pct-ok: #16a34a; --agx-pct-warn: #d97706; --agx-pct-bad: #dc2626;
+      --agx-pct-muted: var(--muted-foreground, #8a8a8a);
+      --agx-fill-ok: linear-gradient(90deg, #4ade80, #22c55e 55%, #16a34a);
+      --agx-fill-warn: linear-gradient(90deg, #fcd34d, #f59e0b 55%, #d97706);
+      --agx-fill-bad: linear-gradient(90deg, #fb7185, #ef4444 55%, #dc2626);
+      --agx-fill-muted: linear-gradient(90deg, rgba(140,140,140,.6), rgba(140,140,140,.35));
+      /* Tab 分段控件：轨道/指示器阴影直接复用主题已有的凹槽/凸起变量，自动适配每套主题 */
+      --agx-ink-3: var(--muted-foreground, rgba(140,140,140,.7));
+      --agx-tabs-bg: var(--agx-track-bg);
+      --agx-tabs-shadow: var(--agx-track-shadow);
+      --agx-ind-bg: linear-gradient(145deg, #fcfdff, #e8ecf4);
+      --agx-ind-shadow: var(--agx-fill-shadow);
+
       box-sizing: border-box;
       width: 100%;
-      padding: 7px 10px;
+      padding: 8px 10px;
       margin: 0 0 6px 0;
-      border-radius: 8px;
-      border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
-      background: var(--card, rgba(128, 128, 128, 0.06));
-      color: var(--foreground, inherit);
+      border-radius: var(--agx-radius);
+      border: 1px solid var(--agx-edge);
+      background: var(--agx-surface);
+      color: var(--agx-ink);
       font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
       font-size: 11px;
       line-height: 1.35;
+      box-shadow: var(--agx-shadow);
+      transition: color 260ms ease, box-shadow 260ms ease, border-color 260ms ease;
       cursor: pointer;
       user-select: none;
-      transition: background-color 150ms ease, border-color 150ms ease;
     }
-    #\${WIDGET_ID}:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
-    #\${WIDGET_ID}[data-compact="true"] { padding: 5px 4px; text-align: center; }
+    /* ---- 六套背景主题（与设置页选项卡一一对应） ---- */
+    #\${WIDGET_ID}[data-theme] { --agx-radius: 16px; padding: 10px 11px; }
+    #\${WIDGET_ID}[data-theme="plain"] {
+      --agx-surface: linear-gradient(150deg, #f3f5fa, #e5e9f1);
+      --agx-edge: rgba(24,30,48,.07);
+      --agx-shadow: 10px 10px 22px rgba(24,30,48,.18), -10px -10px 22px rgba(255,255,255,.95), inset 0 1px 0 rgba(255,255,255,.9);
+      --agx-ink: #3d4453; --agx-ink-2: #5b6270;
+      --agx-divider: rgba(120,130,150,.28);
+      --agx-track-bg: #e2e7ef;
+      --agx-track-shadow: inset 2.5px 2.5px 5px rgba(24,30,48,.2), inset -1.5px -1.5px 3px rgba(255,255,255,.95);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(24,30,48,.22);
+    }
+    #\${WIDGET_ID}[data-theme="aurora"] {
+      --agx-surface:
+        radial-gradient(130% 92% at 6% -6%, rgba(139,146,255,.22), rgba(139,146,255,0) 56%),
+        radial-gradient(120% 84% at 104% 106%, rgba(45,212,191,.19), rgba(45,212,191,0) 60%),
+        linear-gradient(150deg, #f5f7fc, #e4e8f1);
+      --agx-edge: rgba(24,30,48,.06);
+      --agx-shadow: 10px 10px 24px rgba(28,34,54,.19), -10px -10px 24px rgba(255,255,255,.97), inset 0 1px 0 rgba(255,255,255,.9);
+      --agx-ink: #3d4453; --agx-ink-2: #5b6270;
+      --agx-divider: rgba(120,130,160,.26);
+      --agx-track-bg: #e0e6f0;
+      --agx-track-shadow: inset 2.5px 2.5px 5px rgba(34,42,72,.2), inset -1.5px -1.5px 3px rgba(255,255,255,.92);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(24,30,48,.2);
+    }
+    #\${WIDGET_ID}[data-theme="neon"] {
+      --agx-surface:
+        radial-gradient(115% 85% at 2% -4%, rgba(124,92,255,.5), rgba(124,92,255,0) 58%),
+        radial-gradient(110% 80% at 104% 104%, rgba(34,211,238,.32), rgba(34,211,238,0) 62%),
+        linear-gradient(150deg, #232744, #15182c);
+      --agx-edge: rgba(158,168,255,.2);
+      --agx-shadow: 0 0 0 1px rgba(158,168,255,.2), 10px 10px 26px rgba(6,8,22,.62), -5px -5px 18px rgba(255,255,255,.05), inset 0 1px 0 rgba(255,255,255,.16);
+      --agx-ink: #f0f3ff; --agx-ink-2: #a8b2d2;
+      --agx-divider: rgba(180,190,220,.2);
+      --agx-track-bg: rgba(255,255,255,.08);
+      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.5), inset -1px -1px 2px rgba(255,255,255,.1);
+      --agx-fill-shadow: 0 0 10px rgba(74,222,128,.35), inset 0 1px 0 rgba(255,255,255,.45);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #a8b2d2;
+    }
+    #\${WIDGET_ID}[data-theme="glass"] {
+      --agx-surface:
+        radial-gradient(90px 70px at 24% 34%, rgba(99,102,241,.34), rgba(99,102,241,0) 72%),
+        radial-gradient(100px 80px at 78% 62%, rgba(16,185,129,.28), rgba(16,185,129,0) 72%),
+        linear-gradient(158deg, rgba(255,255,255,.9), rgba(255,255,255,.58));
+      --agx-edge: rgba(255,255,255,.94);
+      --agx-shadow: 0 16px 32px -18px rgba(38,55,110,.5), 0 2px 6px rgba(38,55,110,.06), inset 0 1px 0 rgba(255,255,255,.95);
+      --agx-ink: #2a3350; --agx-ink-2: #5b6478;
+      --agx-divider: rgba(90,110,160,.25);
+      --agx-track-bg: rgba(255,255,255,.62);
+      --agx-track-shadow: inset 0 1px 3px rgba(38,55,110,.16), inset 0 -1px 0 rgba(255,255,255,.9);
+      --agx-fill-shadow: 0 3px 10px -2px rgba(16,163,74,.5), inset 0 1px 0 rgba(255,255,255,.5);
+      backdrop-filter: blur(14px) saturate(1.4);
+    }
+    #\${WIDGET_ID}[data-theme="coral"] {
+      --agx-surface: linear-gradient(146deg, #fffaf7 0%, #ffeade 36%, #ffd9cc 68%, #fff3ea 100%);
+      --agx-edge: rgba(190,130,110,.18);
+      --agx-shadow: 10px 10px 22px rgba(112,60,40,.17), -10px -10px 22px rgba(255,255,255,.97), inset 0 1px 0 #fff;
+      --agx-ink: #6a4439; --agx-ink-2: #8b6559;
+      --agx-divider: rgba(150,95,75,.22);
+      --agx-track-bg: #f4ded5;
+      --agx-track-shadow: inset 2.5px 2.5px 5px rgba(130,72,50,.18), inset -1.5px -1.5px 3px rgba(255,255,255,.95);
+      --agx-pct-ok: #12885c; --agx-pct-warn: #b45f0a; --agx-pct-bad: #cf4040;
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(112,60,40,.18);
+    }
+    #\${WIDGET_ID}[data-theme="grid"] {
+      --agx-surface:
+        radial-gradient(120% 82% at 100% 0%, rgba(34,211,238,.17), rgba(34,211,238,0) 54%),
+        radial-gradient(circle at center, rgba(80,104,152,.18) 1px, rgba(80,104,152,0) 1.25px) 0 0 / 9px 9px,
+        linear-gradient(150deg, #f7f9fd, #e7edf7);
+      --agx-edge: rgba(120,140,190,.22);
+      --agx-shadow: 9px 9px 20px rgba(24,38,60,.16), -9px -9px 20px rgba(255,255,255,.98), inset 0 1px 0 #fff;
+      --agx-ink: #3d4453; --agx-ink-2: #5b6270;
+      --agx-divider: rgba(110,130,170,.24);
+      --agx-track-bg: #e0e9f3;
+      --agx-track-shadow: inset 2px 2px 4px rgba(24,46,72,.19), inset -1px -1px 2px rgba(255,255,255,.95);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(24,38,60,.18);
+    }
+
+    /* ---- 深色模式：每套主题保留材质特征，底色转深、文字转亮 ---- */
+    /* 素光 → 深灰磨砂，双向投影改为深色明暗 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="plain"] {
+      --agx-surface: linear-gradient(150deg, #292e3b, #20242f);
+      --agx-edge: rgba(255,255,255,.07);
+      --agx-shadow: 8px 8px 20px rgba(0,0,0,.5), -8px -8px 20px rgba(255,255,255,.045), inset 0 1px 0 rgba(255,255,255,.08);
+      --agx-ink: #e8ebf2; --agx-ink-2: #a7b0c2;
+      --agx-divider: rgba(255,255,255,.14);
+      --agx-track-bg: #353b4a;
+      --agx-track-shadow: inset 2px 2px 5px rgba(0,0,0,.45), inset -1px -1px 3px rgba(255,255,255,.06);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 1px 1px 4px rgba(0,0,0,.4);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #a7b0c2;
+    }
+    /* 极光 → 深色底上的紫/青光晕更明显 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="aurora"] {
+      --agx-surface:
+        radial-gradient(130% 92% at 6% -6%, rgba(129,140,248,.3), rgba(129,140,248,0) 58%),
+        radial-gradient(120% 84% at 104% 106%, rgba(45,212,191,.24), rgba(45,212,191,0) 62%),
+        linear-gradient(150deg, #22263a, #1a1e2c);
+      --agx-edge: rgba(255,255,255,.07);
+      --agx-shadow: 8px 8px 22px rgba(0,0,0,.5), -8px -8px 22px rgba(255,255,255,.045), inset 0 1px 0 rgba(255,255,255,.08);
+      --agx-ink: #e8ebf4; --agx-ink-2: #a7b0c4;
+      --agx-divider: rgba(160,170,220,.2);
+      --agx-track-bg: #343a4d;
+      --agx-track-shadow: inset 2px 2px 5px rgba(0,0,0,.45), inset -1px -1px 3px rgba(255,255,255,.06);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 1px 1px 4px rgba(0,0,0,.35);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #a7b0c4;
+    }
+    /* 霓虹夜色 → 本就是深色，深色侧栏下收掉亮白阴影，光晕更融 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="neon"] {
+      --agx-surface:
+        radial-gradient(115% 85% at 2% -4%, rgba(124,92,255,.42), rgba(124,92,255,0) 58%),
+        radial-gradient(110% 80% at 104% 104%, rgba(34,211,238,.28), rgba(34,211,238,0) 62%),
+        linear-gradient(150deg, #20243e, #141727);
+      --agx-edge: rgba(158,168,255,.18);
+      --agx-shadow: 0 0 0 1px rgba(158,168,255,.16), 8px 8px 24px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.12);
+      --agx-track-bg: rgba(255,255,255,.07);
+      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.55), inset -1px -1px 2px rgba(255,255,255,.07);
+    }
+    /* 极光玻璃 → 半透明深色玻璃 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="glass"] {
+      --agx-surface:
+        radial-gradient(90px 70px at 24% 34%, rgba(99,102,241,.3), rgba(99,102,241,0) 72%),
+        radial-gradient(100px 80px at 78% 62%, rgba(16,185,129,.24), rgba(16,185,129,0) 72%),
+        linear-gradient(158deg, rgba(48,53,72,.82), rgba(30,34,48,.68));
+      --agx-edge: rgba(255,255,255,.12);
+      --agx-shadow: 0 16px 32px -18px rgba(0,0,0,.7), 0 2px 6px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.12);
+      --agx-ink: #eef1f8; --agx-ink-2: #aeb6cc;
+      --agx-divider: rgba(160,175,220,.2);
+      --agx-track-bg: rgba(255,255,255,.1);
+      --agx-track-shadow: inset 0 1px 3px rgba(0,0,0,.4), inset 0 -1px 0 rgba(255,255,255,.08);
+      --agx-fill-shadow: 0 3px 10px -2px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.25);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #aeb6cc;
+    }
+    /* 暖阳珊瑚 → 深暖棕底，保留温度感 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="coral"] {
+      --agx-surface: linear-gradient(146deg, #352924 0%, #3d2d28 36%, #332622 68%, #2c221f 100%);
+      --agx-edge: rgba(230,180,160,.12);
+      --agx-shadow: 8px 8px 20px rgba(0,0,0,.48), -8px -8px 20px rgba(255,235,220,.035), inset 0 1px 0 rgba(255,235,220,.1);
+      --agx-ink: #f4e6dc; --agx-ink-2: #c9a99a;
+      --agx-divider: rgba(230,180,160,.18);
+      --agx-track-bg: #4a3730;
+      --agx-track-shadow: inset 2px 2px 5px rgba(0,0,0,.4), inset -1px -1px 3px rgba(255,220,200,.06);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,235,220,.22), 1px 1px 4px rgba(0,0,0,.35);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #c9a99a;
+    }
+    /* 科技点阵 → 深色仪表盘 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="grid"] {
+      --agx-surface:
+        radial-gradient(120% 82% at 100% 0%, rgba(34,211,238,.16), rgba(34,211,238,0) 54%),
+        radial-gradient(circle at center, rgba(140,165,215,.18) 1px, rgba(140,165,215,0) 1.25px) 0 0 / 9px 9px,
+        linear-gradient(150deg, #242a38, #1b202c);
+      --agx-edge: rgba(140,165,215,.16);
+      --agx-shadow: 8px 8px 18px rgba(0,0,0,.45), -8px -8px 18px rgba(255,255,255,.035), inset 0 1px 0 rgba(255,255,255,.08);
+      --agx-ink: #e6ecf5; --agx-ink-2: #a3aec4;
+      --agx-divider: rgba(130,155,200,.2);
+      --agx-track-bg: #343b4b;
+      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.4), inset -1px -1px 2px rgba(255,255,255,.06);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.22), 1px 1px 4px rgba(0,0,0,.35);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #a3aec4;
+    }
+    /* 悬停不改底色：卡片常驻左下角，鼠标划过时保持稳定外观 */
+    #\${WIDGET_ID}[data-compact="true"] { padding: 6px 4px; text-align: center; }
     #\${WIDGET_ID} .gq-header {
       display: flex; align-items: center; justify-content: space-between;
-      margin-bottom: 5px; font-size: 10px; font-weight: 600; letter-spacing: 0.02em;
-      color: var(--muted-foreground, rgba(140, 140, 140, 0.9));
+      margin-bottom: 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.03em;
+      color: var(--agx-ink, var(--foreground, inherit)); opacity: 0.72;
     }
     #\${WIDGET_ID} .gq-header-right { display: flex; align-items: center; gap: 5px; }
+    #\${WIDGET_ID} .gq-tabs + .gq-icon-btn { margin-left: 5px; }
     #\${WIDGET_ID} .gq-icon-btn {
       display: inline-flex; align-items: center; justify-content: center;
       width: 22px; height: 22px; padding: 0; border: none; border-radius: 4px;
       background: transparent; color: inherit; cursor: pointer; opacity: 0.75; font-size: 18px; line-height: 1;
     }
-    #\${WIDGET_ID} .gq-icon-btn:hover { opacity: 1; background: var(--secondary, rgba(128, 128, 128, 0.2)); }
+    #\${WIDGET_ID} .gq-icon-btn:hover { opacity: 1; }
+    /* 设置弹窗关闭后焦点会还原到齿轮按钮，宿主的全局 :focus-visible 会给它一圈浅蓝描边；
+       这里去掉描边，只保留"不透明度拉满"作为键盘聚焦提示。 */
+    #\${WIDGET_ID} .gq-icon-btn:focus,
+    #\${WIDGET_ID} .gq-icon-btn:focus-visible { outline: none; opacity: 1; }
     #\${WIDGET_ID}[data-compact="true"] .gq-header,
     #\${WIDGET_ID}[data-compact="true"] .gq-group-title,
     #\${WIDGET_ID}[data-compact="true"] .gq-reset { display: none; }
     #\${WIDGET_ID} .gq-group + .gq-group {
       margin-top: 7px; padding-top: 6px;
-      border-top: 1px dashed var(--border, rgba(128, 128, 128, 0.2));
+      border-top: 1px dashed var(--agx-divider, var(--border, rgba(128, 128, 128, 0.2)));
     }
-    #\${WIDGET_ID} .gq-hover-group { display: none; }
-    #\${WIDGET_ID}:hover .gq-hover-group { display: block; }
+    /* 悬停展开的第三方额度：用 grid 行高 0fr → 1fr 过渡（可精确过渡到内容高度）。
+       收起时内容随行高一起收缩并渐隐，动画结束才彻底不可见，
+       不再是鼠标一挪开就整块消失。 */
+    #\${WIDGET_ID} .gq-group.gq-hover-group {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      margin-top: 0;
+      padding-top: 0;
+      border-top-width: 0;
+      transition:
+        grid-template-rows 260ms cubic-bezier(0.4, 0, 0.2, 1),
+        opacity 180ms ease 80ms,
+        margin-top 260ms cubic-bezier(0.4, 0, 0.2, 1),
+        padding-top 260ms cubic-bezier(0.4, 0, 0.2, 1),
+        border-top-width 260ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    #\${WIDGET_ID} .gq-group.gq-hover-group > .gq-hover-inner { overflow: hidden; min-height: 0; }
+    #\${WIDGET_ID}[data-hover="true"] .gq-group.gq-hover-group {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top-width: 1px;
+      transition:
+        grid-template-rows 200ms cubic-bezier(0.4, 0, 0.2, 1),
+        opacity 160ms ease,
+        margin-top 200ms cubic-bezier(0.4, 0, 0.2, 1),
+        padding-top 200ms cubic-bezier(0.4, 0, 0.2, 1),
+        border-top-width 200ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
     #\${WIDGET_ID} .gq-group-title {
-      font-size: 10px; font-weight: 600; color: var(--foreground, inherit); opacity: 0.85; margin-bottom: 3px;
+      font-size: 10px; font-weight: 600; color: var(--agx-ink, var(--foreground, inherit)); opacity: 1; margin-bottom: 3px;
     }
     #\${WIDGET_ID} .gq-row { display: flex; flex-direction: column; gap: 2px; }
     #\${WIDGET_ID} .gq-row + .gq-row { margin-top: 4px; }
     #\${WIDGET_ID} .gq-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; white-space: nowrap; }
     #\${WIDGET_ID}[data-compact="true"] .gq-meta { flex-direction: column; align-items: center; gap: 1px; }
-    #\${WIDGET_ID} .gq-label { font-weight: 500; color: var(--muted-foreground, rgba(140, 140, 140, 0.9)); }
+    #\${WIDGET_ID} .gq-label { font-weight: 500; color: var(--agx-ink-2, var(--foreground, inherit)); opacity: 0.92; }
     #\${WIDGET_ID} .gq-right { display: flex; align-items: baseline; gap: 5px; font-variant-numeric: tabular-nums; }
-    #\${WIDGET_ID} .gq-reset { font-size: 10px; color: var(--muted-foreground, rgba(140, 140, 140, 0.8)); }
-    #\${WIDGET_ID} .gq-pct { font-weight: 600; }
+    #\${WIDGET_ID} .gq-reset { font-size: 10px; color: var(--agx-ink-2, var(--foreground, inherit)); opacity: 0.7; }
+    #\${WIDGET_ID} .gq-pct { font-weight: 700; letter-spacing: -0.01em; }
     #\${WIDGET_ID} .gq-track {
-      width: 100%; height: 3.5px; border-radius: 999px;
-      background: var(--secondary, rgba(128, 128, 128, 0.18)); overflow: hidden;
+      width: 100%; height: 5px; border-radius: 999px;
+      background: var(--agx-track-bg, color-mix(in srgb, var(--foreground, #000) 9%, transparent));
+      box-shadow: var(--agx-track-shadow, none);
+      overflow: hidden;
     }
     #\${WIDGET_ID}[data-compact="true"] .gq-track { height: 3px; }
-    #\${WIDGET_ID} .gq-fill { height: 100%; border-radius: 999px; transition: width 300ms ease, background-color 300ms ease; }
-    #\${WIDGET_ID} .gq-status { font-size: 10px; color: var(--muted-foreground, rgba(140, 140, 140, 0.85)); }
+    #\${WIDGET_ID} .gq-fill {
+      height: 100%; border-radius: 999px;
+      box-shadow: var(--agx-fill-shadow, none);
+      transition: width 300ms ease;
+    }
+    #\${WIDGET_ID} .gq-status { font-size: 10px; color: var(--agx-ink-2, var(--foreground, inherit)); opacity: 0.85; }
+
+    /* ---- Tab 面板样式（新）：分段切换 + 交叉淡入 ---- */
+    #\${WIDGET_ID} .gq-tabs {
+      position: relative; margin-left: auto; display: inline-flex; padding: 2px; gap: 0;
+      border-radius: 9px; background: var(--agx-tabs-bg); box-shadow: var(--agx-tabs-shadow);
+    }
+    #\${WIDGET_ID} .gq-tabs-ind {
+      position: absolute; top: 2px; left: 0; height: calc(100% - 4px); width: 0;
+      border-radius: 7px; background: var(--agx-ind-bg); box-shadow: var(--agx-ind-shadow);
+      transform: translateX(0);
+      transition: transform .28s cubic-bezier(.34,.9,.34,1), width .28s cubic-bezier(.34,.9,.34,1);
+      will-change: transform, width; pointer-events: none;
+    }
+    #\${WIDGET_ID} .gq-tab {
+      position: relative; z-index: 1; appearance: none; border: 0; cursor: pointer; font: inherit;
+      font-size: 10px; font-weight: 600; padding: 3px 8px; border-radius: 7px;
+      background: transparent; color: var(--agx-ink-3); transition: color .2s ease;
+    }
+    #\${WIDGET_ID} .gq-tab.on { color: var(--agx-ink); }
+    #\${WIDGET_ID} .gq-tab:focus { outline: none; }
+    #\${WIDGET_ID} .gq-tabbody { display: grid; margin-top: 10px; }
+    #\${WIDGET_ID} .gq-panel {
+      grid-area: 1 / 1; display: flex; flex-direction: column; gap: 9px;
+      opacity: 0; transform: translateY(7px) scale(.995);
+      transition: opacity .19s ease, transform .26s cubic-bezier(.4,0,.2,1);
+      pointer-events: none;
+    }
+    #\${WIDGET_ID} .gq-panel.is-active {
+      opacity: 1; transform: translateY(0) scale(1);
+      transition: opacity .22s ease .04s, transform .3s cubic-bezier(.22,1,.3,1) .02s;
+      pointer-events: auto;
+    }
+    /* Tab 本身即是分组标题，隐藏原分组标题与分隔线 */
+    #\${WIDGET_ID} .gq-tabbody .gq-group-title { display: none; }
+    #\${WIDGET_ID} .gq-tabbody .gq-group + .gq-group { margin-top: 0; padding-top: 0; border-top: 0; }
+    #\${WIDGET_ID} .gq-tabbody .gq-row { gap: 5px; }
+    #\${WIDGET_ID} .gq-tabbody .gq-label { font-size: 11px; font-weight: 550; opacity: 1; }
+    #\${WIDGET_ID} .gq-tabbody .gq-pct { font-size: 12px; font-weight: 750; }
+    #\${WIDGET_ID} .gq-tabbody .gq-track { height: 7px; }
+    #\${WIDGET_ID} .gq-tabbody .gq-fill { transition: width .46s cubic-bezier(.4,0,.2,1); }
+    /* compact 侧栏放不下两个标签，隐藏分段控件，退回单行展示当前 Tab */
+    #\${WIDGET_ID}[data-compact="true"] .gq-tabs { display: none; }
+    /* 深色卡（霓虹 / 宿主深色模式）的指示器改暗色，浅色 pill 会在深底上发白 */
+    #\${WIDGET_ID}[data-theme="neon"],
+    #\${WIDGET_ID}[data-scheme="dark"] {
+      --agx-ind-bg: linear-gradient(145deg, #3b4058, #2b3044);
+      --agx-ind-shadow: 1.5px 1.5px 4px rgba(0,0,0,.5), -1px -1px 3px rgba(255,255,255,.08);
+      --agx-ink-3: var(--agx-ink-2);
+    }
 
     #\${BEAM_CANVAS_ID} {
       position: absolute; inset: -6px; width: calc(100% + 12px); height: calc(100% + 12px);
@@ -997,6 +1536,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       transition: opacity 150ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-section[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    /* label/desc 直接置于 section 下（无 .gqs-row 包裹）时补内边距，避免标题贴边框 */
+    #\${SETTINGS_PANEL_ID} .gqs-section.gqs-section-pad { padding: 14px 16px; }
+    #\${SETTINGS_PANEL_ID} .gqs-section-pad > .gqs-seg { margin-top: 10px; }
     #\${SETTINGS_PANEL_ID} .gqs-row {
       display: flex; align-items: center; justify-content: space-between; gap: 16px;
       padding: 14px 16px;
@@ -1010,6 +1552,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       background: var(--secondary, rgba(128, 128, 128, 0.04));
     }
     #\${SETTINGS_PANEL_ID} .gqs-row-sub[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    /* 第三层：选了「同时显示」后才出现的 Claude 显示方式，再缩进一档以体现层级 */
+    #\${SETTINGS_PANEL_ID} .gqs-row-sub2 { padding-left: 40px; background: var(--secondary-2, rgba(128, 128, 128, 0.08)); }
     #\${SETTINGS_PANEL_ID} .gqs-label { font-size: 13.5px; font-weight: 500; margin-bottom: 2px; }
     #\${SETTINGS_PANEL_ID} .gqs-desc { font-size: 12px; color: var(--muted-foreground, #888); line-height: 1.4; }
     #\${SETTINGS_PANEL_ID} .gqs-switch {
@@ -1038,6 +1582,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       border-color: #2563eb; background: rgba(37, 99, 235, 0.14); font-weight: 500;
     }
     #\${SETTINGS_PANEL_ID} .gqs-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-themes {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+      margin-top: 10px; width: 100%;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-theme {
+      display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+      padding: 8px; border: 1px solid var(--border, rgba(128,128,128,.22)); border-radius: 9px;
+      background: transparent; color: var(--foreground, inherit); cursor: pointer;
+      font-family: inherit; font-size: 11.5px; text-align: left;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-theme:hover { border-color: #2563eb; background: var(--accent, rgba(128,128,128,.08)); }
+    #\${SETTINGS_PANEL_ID} .gqs-theme[data-active="true"] {
+      border-color: #2563eb; background: rgba(37, 99, 235, 0.1); font-weight: 600;
+      box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.35);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-theme:focus { outline: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-theme:focus-visible { outline: 2px solid rgba(37, 99, 235, 0.55); outline-offset: 2px; }
+    #\${SETTINGS_PANEL_ID} .gqs-theme-swatch {
+      width: 100%; height: 30px; border-radius: 6px; flex: none;
+      border: 1px solid rgba(128,128,128,.24);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.6);
+    }
     #\${SETTINGS_PANEL_ID} .gqs-check {
       display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer;
     }
@@ -1088,6 +1655,95 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     #\${ENHANCE_BTN_ID}[data-state="done"] { opacity: 1; background: rgba(37, 99, 235, 0.16); border-color: rgba(37, 99, 235, 0.45); }
     #\${ENHANCE_BTN_ID}[data-loading="true"] { opacity: 1; pointer-events: none; background: rgba(37, 99, 235, 0.12); border-color: rgba(37, 99, 235, 0.4); }
     #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-icon { animation: agx-enh-pulse 900ms ease-in-out infinite; }
+    /* 输入框下方的 skill 开关条：沿用宿主变量，深浅色自动跟随 */
+    #\${SKILL_BAR_ID} {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      width: 100%; padding: 6px 2px 0;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    }
+    #\${SKILL_BAR_ID}[data-hidden="true"] { display: none; }
+    #\${SKILL_BAR_ID} .agx-skill-chip {
+      display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+      height: 24px; padding: 0 9px;
+      /* 底色/描边用前景色混合，浅色主题得到浅灰、深色主题得到亮灰，不会和宿主背景糊在一起 */
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--foreground, #000) 16%, transparent);
+      background: color-mix(in srgb, var(--foreground, #000) 7%, transparent);
+      color: var(--foreground, inherit);
+      font: inherit; font-size: 11.5px; line-height: 1; cursor: pointer; opacity: 0.9;
+      transition: opacity 120ms ease, border-color 120ms ease, background-color 120ms ease;
+    }
+    #\${SKILL_BAR_ID} .agx-skill-chip:hover {
+      opacity: 1; background: color-mix(in srgb, var(--foreground, #000) 13%, transparent);
+    }
+    #\${SKILL_BAR_ID} .agx-skill-chip[data-on="true"] {
+      opacity: 1; border-color: rgba(37, 99, 235, 0.5); background: rgba(37, 99, 235, 0.12);
+    }
+    #\${SKILL_BAR_ID} .agx-skill-dot {
+      width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto;
+      background: rgba(140, 140, 140, 0.65);
+    }
+    #\${SKILL_BAR_ID} .agx-skill-chip[data-on="true"] .agx-skill-dot {
+      background: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+    }
+    #\${SKILL_BAR_ID} .agx-skill-chip[data-pending="true"] { opacity: 0.55; pointer-events: none; }
+    #\${SKILL_BAR_ID} .agx-skill-note { font-size: 11px; opacity: 0.6; }
+    #\${SKILL_BAR_ID} .agx-skill-note[data-error="true"] { color: #dc2626; opacity: 0.9; }
+    #\${SKILL_BAR_ID} .agx-skill-gear {
+      margin-left: auto; display: inline-flex; align-items: center; justify-content: center;
+      width: 22px; height: 22px; padding: 0; flex: 0 0 auto;
+      border: 1px solid transparent; border-radius: 999px; background: transparent;
+      color: inherit; font-size: 12px; line-height: 1; cursor: pointer; opacity: 0.5;
+    }
+    #\${SKILL_BAR_ID} .agx-skill-gear:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
+
+    /* 设置面板里的 skill 清单 */
+    #\${SETTINGS_PANEL_ID} .gqs-skills { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+    #\${SETTINGS_PANEL_ID} .gqs-skills[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-item {
+      display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-item:hover { background: var(--accent, rgba(128, 128, 128, 0.1)); }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-name {
+      flex: 1 1 auto; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-kind { flex: 0 0 auto; font-size: 10.5px; opacity: 0.55; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-state { flex: 0 0 auto; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-state[disabled] { opacity: 0.5; cursor: default; }
+    /* 移除按钮：默认很淡，悬停才变红，避免一列红色叉号 */
+    #\${SETTINGS_PANEL_ID} .gqs-skill-remove {
+      flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; padding: 0; border-radius: 999px;
+      border: 1px solid transparent; background: transparent; color: inherit;
+      font-size: 13px; line-height: 1; cursor: pointer; opacity: 0.4;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-remove:hover {
+      opacity: 1; color: #ef4444; background: rgba(220, 38, 38, 0.14);
+    }
+    /* 添加候选面板：点「添加」才出现，避免把机器上所有 skill 直接铺在设置里 */
+    #\${SETTINGS_PANEL_ID} .gqs-skill-picker {
+      display: flex; flex-direction: column; gap: 2px;
+      margin: 6px 8px 2px; padding: 5px; max-height: 208px; overflow-y: auto;
+      border-radius: 9px;
+      border: 1px solid color-mix(in srgb, var(--foreground, #000) 14%, transparent);
+      background: color-mix(in srgb, var(--foreground, #000) 4%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-picker[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-picker .gqs-desc { padding: 4px 6px; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-pick {
+      display: flex; align-items: center; gap: 8px; width: 100%;
+      padding: 5px 7px; border: 0; border-radius: 7px; background: transparent;
+      color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-pick:hover {
+      background: color-mix(in srgb, var(--foreground, #000) 10%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-pick .gqs-skill-kind { margin-left: auto; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-state[data-on="true"] {
+      border-color: rgba(37, 99, 235, 0.45); background: rgba(37, 99, 235, 0.12);
+    }
     @keyframes agx-enh-pulse {
       0%, 100% { opacity: 0.45; transform: scale(0.9); }
       50% { opacity: 1; transform: scale(1.12); }
@@ -1137,13 +1793,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return Math.max(1, mins) + 'm';
   }
 
+  // 百分比文字与进度条走主题变量：浅色主题用深实色、深色主题（霓虹）自动换成亮色
   function barColor(bucket) {
     if (!bucket || bucket.disabled || typeof bucket.fraction !== 'number') {
-      return 'var(--muted-foreground, #888)';
+      return 'var(--agx-pct-muted, var(--muted-foreground, #8a8a8a))';
     }
-    if (bucket.fraction <= 0.05) return '#ef4444';
-    if (bucket.fraction <= 0.25) return '#f59e0b';
-    return '#10b981';
+    if (bucket.fraction <= 0.05) return 'var(--agx-pct-bad, #dc2626)';
+    if (bucket.fraction <= 0.25) return 'var(--agx-pct-warn, #d97706)';
+    return 'var(--agx-pct-ok, #16a34a)';
+  }
+
+  function barFill(bucket) {
+    if (!bucket || bucket.disabled || typeof bucket.fraction !== 'number') {
+      return 'var(--agx-fill-muted, linear-gradient(90deg, rgba(140,140,140,.6), rgba(140,140,140,.35)))';
+    }
+    if (bucket.fraction <= 0.05) return 'var(--agx-fill-bad, linear-gradient(90deg, #fb7185, #ef4444 55%, #dc2626))';
+    if (bucket.fraction <= 0.25) return 'var(--agx-fill-warn, linear-gradient(90deg, #fcd34d, #f59e0b 55%, #d97706))';
+    return 'var(--agx-fill-ok, linear-gradient(90deg, #4ade80, #22c55e 55%, #16a34a))';
   }
 
   const state = {
@@ -1151,9 +1817,12 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     data: window.__antigravityXState?.data || window.__geminiQuotaState?.data || null,
     models: Array.isArray(window.__antigravityXState?.models) ? window.__antigravityXState.models : [],
     settings: loadSettings(),
+    activeTab: 'gemini', // Tab 样式下当前选中的标签，内存态，不持久化
     lastRenderKey: '',
     update: null,
-    updateStatus: null
+    updateStatus: null,
+    // skill 开关：units 由宿主扫描后推回来，客户端只缓存展示与乐观状态
+    skills: { units: [], loading: false, error: '', pickerOpen: false }
   };
   window.__antigravityXState = state;
 
@@ -1304,21 +1973,182 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     if (settingsActive) renderSettingsPanel();
   };
 
+  // 卡片高度变化（悬停展开、数据加载完、窄栏切换）统一走这里：
+  // 量旧高 → 改内容 → 量新高 → 用显式 height 做过渡，结束后还原 auto。
+  const HEIGHT_ANIM_MS = 180;
+  const heightAnimations = new WeakMap();
+
+  // 复位内联的高度/溢出/过渡；任何"动画被中断"的路径都必须走到这里，
+  // 否则卡片会一直卡在某个固定高度上。
+  function resetHeightPin(el) {
+    el.style.transition = '';
+    el.style.height = '';
+    el.style.overflow = '';
+  }
+
+  function animateCardHeight(el, mutate) {
+    if (!el || !el.isConnected) {
+      mutate();
+      return;
+    }
+    // 尊重系统"减少动态效果"偏好：直接改，不做过渡
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      mutate();
+      return;
+    }
+    const running = heightAnimations.get(el);
+    if (running) {
+      running.cancel();
+      heightAnimations.delete(el);
+      resetHeightPin(el);
+    }
+    const from = el.getBoundingClientRect().height;
+    let to = from;
+    try {
+      mutate();
+      to = el.getBoundingClientRect().height;
+    } catch (err) {
+      resetHeightPin(el);
+      throw err;
+    }
+    if (from < 1 || Math.abs(to - from) < 0.5) return;
+    el.style.overflow = 'hidden';
+    el.style.height = from + 'px';
+    void el.offsetHeight;
+    el.style.transition = 'height ' + HEIGHT_ANIM_MS + 'ms cubic-bezier(0.4, 0, 0.2, 1)';
+    el.style.height = to + 'px';
+    let timer = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      el.removeEventListener('transitionend', onEnd);
+      if (heightAnimations.get(el) === handle) heightAnimations.delete(el);
+      resetHeightPin(el);
+    };
+    const onEnd = (e) => {
+      if (e.propertyName === 'height') finish();
+    };
+    el.addEventListener('transitionend', onEnd);
+    timer = setTimeout(finish, HEIGHT_ANIM_MS + 160);
+    const handle = {
+      cancel: () => {
+        clearTimeout(timer);
+        el.removeEventListener('transitionend', onEnd);
+      }
+    };
+    heightAnimations.set(el, handle);
+  }
+
+  // Tab 分段切换：定位指示器、绑定点击、切换时重跑进度条生长动画。
+  // reduce-motion 下退化为瞬时切换，保留选中态。
+  function setupTabs(el, active) {
+    const tabsBox = el.querySelector('.gq-tabs');
+    const ind = el.querySelector('.gq-tabs-ind');
+    const buttons = [...el.querySelectorAll('.gq-tab')];
+    const panels = [...el.querySelectorAll('.gq-panel')];
+    if (!tabsBox || !ind || !buttons.length) return;
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+
+    const placeInd = (btn, animate) => {
+      const host = tabsBox.getBoundingClientRect();
+      const r = btn.getBoundingClientRect();
+      if (!animate) ind.style.transition = 'none';
+      ind.style.width = r.width + 'px';
+      ind.style.transform = 'translateX(' + (r.left - host.left) + 'px)';
+      if (!animate) { void ind.offsetWidth; ind.style.transition = ''; }
+    };
+
+    const growBars = (panel) => {
+      if (!panel) return;
+      panel.querySelectorAll('.gq-fill').forEach((bar, i) => {
+        if (reduce) return;
+        const target = bar.style.width;
+        bar.style.transition = 'none';
+        bar.style.width = '0%';
+        void bar.offsetWidth;
+        bar.style.transition = '';
+        setTimeout(() => { bar.style.width = target; }, 90 + i * 70);
+      });
+    };
+
+    const activate = (key, animate) => {
+      const btn = buttons.find(b => b.getAttribute('data-tab') === key);
+      if (!btn) return;
+      buttons.forEach(b => {
+        const on = b === btn;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      placeInd(btn, animate);
+      panels.forEach(p => p.classList.toggle('is-active', p.getAttribute('data-panel') === key));
+      state.activeTab = key;
+      if (animate) growBars(panels.find(p => p.getAttribute('data-panel') === key));
+    };
+
+    buttons.forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation(); // 不要触发卡片的"点击刷新"
+        btn.blur();
+        activate(btn.getAttribute('data-tab'), !reduce);
+      });
+    });
+    activate(active, false);
+    // 字体加载完成后按钮宽度会变，重新定位一次指示器（无动画）
+    document.fonts?.ready.then(() => {
+      if (ind.isConnected) {
+        const btn = buttons.find(b => b.classList.contains('on'));
+        if (btn) placeInd(btn, false);
+      }
+    });
+  }
+
+  // 判断宿主明暗模式：优先读宿主暴露的 --background，颜色深浅最可靠；
+  // 退而求其次看 body 的 theme-light / theme-dark class，最后才用系统偏好。
+  function resolveScheme() {
+    try {
+      const bg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+      // 注意：这段脚本在 Node 侧的模板字符串里，反斜杠需写成双份，注入到页面后才是单份
+      let r = 0, g = 0, b = 0, parsed = false;
+      if (bg.charAt(0) === '#') {
+        const hex = bg.slice(1).replace(/[^0-9a-f]/gi, '');
+        if (hex.length === 3 || hex.length === 6) {
+          const full = hex.length === 3 ? hex.split('').map(c => c + c).join('') : hex;
+          r = parseInt(full.slice(0, 2), 16); g = parseInt(full.slice(2, 4), 16); b = parseInt(full.slice(4, 6), 16);
+          parsed = true;
+        }
+      } else if (bg.indexOf('rgb') === 0) {
+        const parts = bg.replace(/[^0-9,]/g, '').split(',');
+        if (parts.length >= 3) { r = Number(parts[0]); g = Number(parts[1]); b = Number(parts[2]); parsed = true; }
+      }
+      if (parsed) return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128 ? 'dark' : 'light';
+    } catch {}
+    const bodyCls = ' ' + (document.body?.className || '') + ' ';
+    if (bodyCls.indexOf(' theme-dark ') >= 0 || bodyCls.indexOf(' vs-dark ') >= 0) return 'dark';
+    if (bodyCls.indexOf(' theme-light ') >= 0 || bodyCls.indexOf(' vs-light ') >= 0) return 'light';
+    return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
+  }
+
   function renderWidget(el, force = false) {
     const data = state.data;
     const cfg = state.settings;
     const width = el.parentElement?.getBoundingClientRect().width || 200;
     const compact = width > 0 && width < 130;
     el.dataset.compact = compact ? 'true' : 'false';
+    // 背景主题与宿主明暗模式都作为 data 属性挂在卡片上，CSS 变量即时生效
+    if (el.dataset.theme !== cfg.cardTheme) el.dataset.theme = cfg.cardTheme;
+    const scheme = resolveScheme();
+    if (el.dataset.scheme !== scheme) el.dataset.scheme = scheme;
     el.title = t('clickRefresh');
 
     const renderKey = JSON.stringify([
       compact,
+      scheme,
       cfg.masterEnabled,
       cfg.language,
       cfg.showQuota,
       cfg.quotaMode,
       cfg.hoverShowThirdParty,
+      cfg.cardTheme,
+      cfg.panelStyle,
       data?.ok ?? null,
       data?.error ?? '',
       data?.updatedAt ?? 0
@@ -1329,23 +2159,30 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     state.lastRenderKey = renderKey;
 
     if (!data) {
-      el.innerHTML = \`<div class="gq-header"><span>\${t('cardTitle')}</span></div><div class="gq-status">\${t('loading')}</div>\`;
+      animateCardHeight(el, () => {
+        el.innerHTML = \`<div class="gq-header"><span>\${t('cardTitle')}</span></div><div class="gq-status">\${t('loading')}</div>\`;
+      });
       return;
     }
     if (!data.ok) {
       const errMsg = data.error === 'NO_QUOTA_GROUPS' ? t('noGroups') : (data.error || t('fetchFailed'));
-      el.innerHTML = \`<div class="gq-header"><span>\${t('cardTitle')}</span></div><div class="gq-status">\${errMsg}</div>\`;
+      animateCardHeight(el, () => {
+        el.innerHTML = \`<div class="gq-header"><span>\${t('cardTitle')}</span></div><div class="gq-status">\${errMsg}</div>\`;
+      });
       return;
     }
 
     const renderRow = (label, bucket) => {
       const pctStr = formatPct(bucket);
       const frac = bucket && !bucket.disabled ? bucket.fraction : null;
-      const widthPct = typeof frac === 'number' ? Math.max(0, Math.min(100, frac * 100)) : 0;
+      const rawPct = typeof frac === 'number' ? Math.max(0, Math.min(100, frac * 100)) : 0;
+      // 极低额度（如 0.1%）也给一小段可见的进度，避免看起来像空轨道
+      const widthPct = rawPct > 0 ? Math.max(rawPct, 2) : 0;
       const showReset = bucket && (bucket.disabled || (typeof frac === 'number' && frac < 0.999))
         ? formatCountdown(bucket.resetMs)
         : '';
       const color = barColor(bucket);
+      const fill = barFill(bucket);
       return \`
         <div class="gq-row">
           <div class="gq-meta">
@@ -1356,7 +2193,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             </span>
           </div>
           <div class="gq-track">
-            <div class="gq-fill" style="width:\${widthPct}%;background:\${color}"></div>
+            <div class="gq-fill" style="width:\${widthPct}%;background:\${fill}"></div>
           </div>
         </div>
       \`;
@@ -1364,13 +2201,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
     const renderGroup = (title, shortTitle, groupData, extraClass = '') => {
       if (!groupData) return '';
-      return \`
-        <div class="gq-group \${extraClass}">
+      const body = \`
           <div class="gq-group-title">\${title}</div>
           \${renderRow(compact ? shortTitle + ' 5h' : t('fiveHour'), groupData.fiveHour)}
           \${renderRow(compact ? shortTitle + ' 7d' : t('weekly'), groupData.weekly)}
-        </div>
       \`;
+      // 悬停分组多包一层，供 grid 行高过渡做裁剪（0fr → 1fr）
+      if (extraClass === 'gq-hover-group') {
+        return \`<div class="gq-group gq-hover-group"><div class="gq-hover-inner">\${body}</div></div>\`;
+      }
+      return \`<div class="gq-group \${extraClass}">\${body}</div>\`;
     };
 
     const showThirdPartyAll = cfg.quotaMode === 'all';
@@ -1383,22 +2223,64 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ? new Date(data.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       : '';
 
-    el.innerHTML = \`
+    const tabMode = cfg.panelStyle === 'tab';
+    animateCardHeight(el, () => {
+      const header = \`
       <div class="gq-header">
         <span>\${t('cardTitle')}</span>
         <span class="gq-header-right">
           <span>\${updatedTime}</span>
           <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
         </span>
-      </div>
+      </div>\`;
+
+      if (tabMode) {
+        // 新样式：分段切换。Gemini / Claude 两层 panel 叠放，点击 Tab 交叉淡入。
+        // 上次选中的 Tab 记在 state.activeTab，数据刷新重渲染时保持。
+        const active = state.activeTab === 'claude' ? 'claude' : 'gemini';
+        el.dataset.panel = 'tab';
+        el.innerHTML = \`
+          <div class="gq-header">
+            <span class="gq-brand"><span>\${t('cardTitle')}</span></span>
+            <div class="gq-tabs" role="tablist">
+              <span class="gq-tabs-ind" aria-hidden="true"></span>
+              <button type="button" class="gq-tab\${active === 'gemini' ? ' on' : ''}" data-tab="gemini" role="tab" aria-selected="\${active === 'gemini'}">Gemini</button>
+              <button type="button" class="gq-tab\${active === 'claude' ? ' on' : ''}" data-tab="claude" role="tab" aria-selected="\${active === 'claude'}">Claude</button>
+            </div>
+            <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
+          </div>
+          <div class="gq-tabbody">
+            <div class="gq-panel\${active === 'gemini' ? ' is-active' : ''}" data-panel="gemini" role="tabpanel">
+              \${renderGroup('Gemini', 'G', data.gemini)}
+            </div>
+            <div class="gq-panel\${active === 'claude' ? ' is-active' : ''}" data-panel="claude" role="tabpanel">
+              \${data.thirdParty ? renderGroup('Claude / GPT', 'C', data.thirdParty) : '<div class="gq-status">' + t('noGroups') + '</div>'}
+            </div>
+          </div>
+        \`;
+        // 指示器初始定位（不带动画），并绑定点击
+        setupTabs(el, active);
+      } else {
+        el.dataset.panel = 'classic';
+        el.innerHTML = \`\${header}
       \${renderGroup('Gemini', 'G', data.gemini)}
       \${thirdPartyHtml}
     \`;
-
-    el.querySelector('.gq-settings-trigger')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openPluginSettings();
+      }
     });
+
+    const gearBtn = el.querySelector('.gq-settings-trigger');
+    if (gearBtn) {
+      // 鼠标点击不抢焦点：否则设置弹窗关闭（ESC）后焦点会还原到齿轮上，画出一圈焦点描边
+      gearBtn.addEventListener('mousedown', (e) => {
+        if (e.button === 0) e.preventDefault();
+      });
+      gearBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        gearBtn.blur();
+        openPluginSettings();
+      });
+    }
   }
 
   // --- 原生设置页内核入口与配置面板 ---
@@ -1417,9 +2299,33 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return \`<button type="button" class="gqs-switch" data-setting="\${id}" data-checked="\${checked ? 'true' : 'false'}" aria-checked="\${checked}"><span class="gqs-switch-thumb"></span></button>\`;
   }
 
+  // 设置面板只列"已添加"的项：没扫描到的先占位（enabled=null），宿主回包后补上真实状态。
+  // 这样面板永远不会把机器上所有 skill 摊开，只有用户主动添加的才出现。
+  function addedSkillUnits() {
+    return state.settings.composerSkills.map(id => state.skills.units.find(u => u.id === id) || {
+      id,
+      enabled: null,
+      kinds: [],
+      pending: false,
+      unscanned: true
+    });
+  }
+
+  function skillPickerItems() {
+    const added = new Set(state.settings.composerSkills);
+    return state.skills.units.filter(u => !added.has(u.id));
+  }
+
+  function kindLabel(unit) {
+    if (!unit.kinds || !unit.kinds.length) return '';
+    return unit.kinds.map(k => t(k === 'plugin' ? 'skillKindPlugin' : 'skillKindSkill')).join(' + ');
+  }
+
   function renderSettingsPanel() {
     const panel = document.getElementById(SETTINGS_PANEL_ID);
     if (!panel) return;
+    // 面板一打开就补一次扫描：宿主刚启动时客户端可能还没拿到 skill 清单
+    if (!state.skills.units.length) requestSkills(false);
     const cfg = state.settings;
     const subDisabled = !cfg.masterEnabled;
     const quotaSubDisabled = subDisabled || !cfg.showQuota;
@@ -1461,24 +2367,51 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           </div>
           \${renderSwitch('showQuota', cfg.showQuota)}
         </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${quotaSubDisabled}">
-          <div>
-            <div class="gqs-label">\${t('quotaScopeLabel')}</div>
-            <div class="gqs-desc">\${t('quotaScopeDesc')}</div>
-          </div>
-          <div class="gqs-seg">
-            <button type="button" class="gqs-pill" data-quota-mode="gemini" data-active="\${cfg.quotaMode === 'gemini'}">\${t('modeGemini')}</button>
-            <button type="button" class="gqs-pill" data-quota-mode="all" data-active="\${cfg.quotaMode === 'all'}">\${t('modeAll')}</button>
-          </div>
-        </div>
-        \${cfg.quotaMode === 'gemini' ? \`
+        \${cfg.showQuota ? \`
           <div class="gqs-row gqs-row-sub" data-disabled="\${quotaSubDisabled}">
-            <label class="gqs-check">
-              <input type="checkbox" data-setting-check="hoverShowThirdParty" \${cfg.hoverShowThirdParty ? 'checked' : ''} />
-              <span>\${t('hoverThirdParty')}</span>
-            </label>
+            <div>
+              <div class="gqs-label">\${t('panelStyleLabel')}</div>
+              <div class="gqs-desc">\${t('panelStyleDesc')}</div>
+            </div>
+            <div class="gqs-seg">
+              <button type="button" class="gqs-pill" data-panel-style="tab" data-active="\${cfg.panelStyle === 'tab'}">\${t('panelStyleTab')}</button>
+              <button type="button" class="gqs-pill" data-panel-style="classic" data-active="\${cfg.panelStyle === 'classic'}">\${t('panelStyleClassic')}</button>
+            </div>
           </div>
+          \${cfg.panelStyle === 'classic' ? \`
+            <div class="gqs-row gqs-row-sub gqs-row-sub2" data-disabled="\${quotaSubDisabled}">
+              <div>
+                <div class="gqs-label">\${t('claudeScopeLabel')}</div>
+                <div class="gqs-desc">\${t('claudeScopeDesc')}</div>
+              </div>
+              <div class="gqs-seg">
+                <button type="button" class="gqs-pill" data-quota-mode="gemini" data-active="\${cfg.quotaMode === 'gemini'}">\${t('modeGemini')}</button>
+                <button type="button" class="gqs-pill" data-quota-mode="all" data-active="\${cfg.quotaMode === 'all'}">\${t('modeAll')}</button>
+              </div>
+            </div>
+            \${cfg.quotaMode === 'gemini' ? \`
+              <div class="gqs-row gqs-row-sub gqs-row-sub2" data-disabled="\${quotaSubDisabled}">
+                <label class="gqs-check">
+                  <input type="checkbox" data-setting-check="hoverShowThirdParty" \${cfg.hoverShowThirdParty ? 'checked' : ''} />
+                  <span>\${t('hoverThirdParty')}</span>
+                </label>
+              </div>
+            \` : ''}
+          \` : ''}
         \` : ''}
+      </div>
+
+      <div class="gqs-section gqs-section-pad" data-disabled="\${subDisabled}">
+        <div class="gqs-label">\${t('cardThemeLabel')}</div>
+        <div class="gqs-desc">\${t('cardThemeDesc')}</div>
+        <div class="gqs-themes">
+          \${CARD_THEMES.map(th => \`
+            <button type="button" class="gqs-theme" data-card-theme="\${th.id}" data-active="\${cfg.cardTheme === th.id}" aria-pressed="\${cfg.cardTheme === th.id}">
+              <span class="gqs-theme-swatch" style="background:\${th.preview}"></span>
+              <span>\${t(th.labelKey)}</span>
+            </button>
+          \`).join('')}
+        </div>
       </div>
 
       <div class="gqs-section" data-disabled="\${subDisabled}">
@@ -1539,6 +2472,44 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       <div class="gqs-section" data-disabled="\${subDisabled}">
         <div class="gqs-row">
           <div>
+            <div class="gqs-label">\${t('skillBarLabel')}</div>
+            <div class="gqs-desc">\${t('skillBarDesc')}</div>
+          </div>
+          \${renderSwitch('skillBarEnabled', cfg.skillBarEnabled)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
+          <div>
+            <div class="gqs-label">\${t('skillListLabel')}</div>
+            <div class="gqs-desc">\${t('skillListDesc')}</div>
+          </div>
+          <button type="button" class="gqs-pill" data-skill-add>\${state.skills.loading && state.skills.pickerOpen ? t('skillScanning') : t('skillAdd')}</button>
+        </div>
+        \${state.skills.pickerOpen ? \`
+          <div class="gqs-skill-picker" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
+            \${skillPickerItems().length ? skillPickerItems().map(u => \`
+              <button type="button" class="gqs-skill-pick" data-skill-pick="\${escapeHtml(u.id)}">
+                <span>\${escapeHtml(u.id)}</span>
+                <span class="gqs-skill-kind">\${kindLabel(u)}</span>
+              </button>
+            \`).join('') : \`<div class="gqs-desc">\${state.skills.loading ? t('skillScanning') : t('skillPickerEmpty')}</div>\`}
+          </div>
+        \` : ''}
+        <div class="gqs-skills" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
+          \${addedSkillUnits().length ? addedSkillUnits().map(u => \`
+            <div class="gqs-skill-item">
+              <span class="gqs-skill-name">\${escapeHtml(u.id)}</span>
+              <span class="gqs-skill-kind">\${kindLabel(u)}</span>
+              <button type="button" class="gqs-pill gqs-skill-state" data-skill-toggle="\${escapeHtml(u.id)}" data-on="\${u.enabled ? 'true' : 'false'}" \${u.enabled === null ? 'disabled' : ''}>\${u.pending ? t('skillPending') : (u.enabled === null ? t('skillScanning') : (u.enabled ? t('skillOn') : t('skillOff')))}</button>
+              <button type="button" class="gqs-skill-remove" data-skill-remove="\${escapeHtml(u.id)}" title="\${escapeHtml(t('skillRemove'))}" aria-label="\${escapeHtml(t('skillRemove'))}">×</button>
+            </div>
+          \`).join('') : \`<div class="gqs-row gqs-row-sub"><div class="gqs-desc">\${t('skillEmpty')}</div></div>\`}
+        </div>
+        <div class="gqs-row gqs-row-sub"><div class="gqs-desc">\${t('skillHint')}</div></div>
+      </div>
+
+      <div class="gqs-section" data-disabled="\${subDisabled}">
+        <div class="gqs-row">
+          <div>
             <div class="gqs-label">\${t('updateLabel')}</div>
             <div class="gqs-desc">\${t('updateDesc')} v\${VERSION}</div>
           </div>
@@ -1571,6 +2542,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         saveSettings({ ...state.settings, quotaMode: btn.getAttribute('data-quota-mode') });
       });
     });
+    panel.querySelectorAll('[data-panel-style]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        saveSettings({ ...state.settings, panelStyle: btn.getAttribute('data-panel-style') });
+      });
+    });
+    panel.querySelectorAll('[data-card-theme]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        saveSettings({ ...state.settings, cardTheme: btn.getAttribute('data-card-theme') });
+      });
+    });
     panel.querySelectorAll('[data-setting-check]').forEach(input => {
       input.addEventListener('change', () => {
         const key = input.getAttribute('data-setting-check');
@@ -1599,6 +2580,34 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         const key = select.getAttribute('data-setting-select');
         saveSettings({ ...state.settings, [key]: select.value });
       });
+    });
+    panel.querySelectorAll('[data-skill-add]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.skills.pickerOpen = !state.skills.pickerOpen;
+        // 只有点开添加时才重新扫描：默认不枚举机器上的全部 skill
+        if (state.skills.pickerOpen) requestSkills(true);
+        renderSettingsPanel();
+      });
+    });
+    panel.querySelectorAll('[data-skill-pick]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-skill-pick');
+        if (!id || state.settings.composerSkills.includes(id)) return;
+        state.skills.pickerOpen = false;
+        saveSettings({ ...state.settings, composerSkills: [...state.settings.composerSkills, id] });
+      });
+    });
+    panel.querySelectorAll('[data-skill-remove]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-skill-remove');
+        saveSettings({
+          ...state.settings,
+          composerSkills: state.settings.composerSkills.filter(n => n !== id)
+        });
+      });
+    });
+    panel.querySelectorAll('[data-skill-toggle]').forEach(btn => {
+      btn.addEventListener('click', () => toggleSkill(btn.getAttribute('data-skill-toggle')));
     });
   }
 
@@ -1640,6 +2649,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const contentHost = findContentHost(sidebar);
     if (!sidebar || !contentHost) return;
     settingsActive = true;
+    // 每次进面板都从"收起的添加候选"开始，不留上一次展开的残留
+    state.skills.pickerOpen = false;
     const nav = document.getElementById(SETTINGS_NAV_ID);
     if (nav) nav.dataset.active = 'true';
 
@@ -2172,10 +3183,180 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     mountEnhanceButton(btn, container);
   }
 
+  // --- 输入框下方的 skill 开关 ---
+  // 开关本身不做业务判断：点击就把 id + 目标状态丢给宿主，宿主负责搬目录，
+  // 回包后按宿主扫描到的真实状态重绘，所以多开窗口也不会各自显示一套假状态。
+  let skillRequestSeq = 0;
+  let skillNoteTimer = null;
+
+  function skillUnitsToShow() {
+    const cfg = state.settings;
+    if (!cfg.masterEnabled || !cfg.skillBarEnabled) return [];
+    const byId = new Map(state.skills.units.map(u => [u.id, u]));
+    // 按用户添加的顺序排，而不是按扫描结果的字母序
+    return cfg.composerSkills.map(id => byId.get(id)).filter(Boolean);
+  }
+
+  function requestSkills(force) {
+    if (state.skills.loading) return;
+    // 没有可显示项时 ensureMounted 会反复走到这里，用 5s 窗口压住重复扫描
+    if (!force && Date.now() - (state.skills.scannedAt || 0) < 5000) return;
+    const host = window.__antigravityXSkills;
+    if (typeof host !== 'function') return;
+    state.skills.loading = true;
+    state.skills.scannedAt = Date.now();
+    try {
+      host(JSON.stringify({ action: 'list', requestId: 'skill-' + Date.now() + '-' + (++skillRequestSeq) }));
+    } catch {
+      state.skills.loading = false;
+    }
+  }
+
+  function flashSkillNote(bar, text, isError) {
+    if (!bar) return;
+    let note = bar.querySelector('.agx-skill-note');
+    if (!note) {
+      note = document.createElement('span');
+      note.className = 'agx-skill-note';
+      bar.appendChild(note);
+    }
+    note.textContent = text;
+    note.dataset.error = isError ? 'true' : 'false';
+    if (skillNoteTimer) clearTimeout(skillNoteTimer);
+    skillNoteTimer = setTimeout(() => {
+      skillNoteTimer = null;
+      note?.remove();
+    }, isError ? 3600 : 1600);
+  }
+
+  function toggleSkill(id) {
+    const unit = state.skills.units.find(u => u.id === id);
+    if (!unit || unit.pending) return;
+    // 同一次点击可能被重复派发（重渲染后的事件重入 / 双击），
+    // 目录搬移是幂等反向操作，重复执行会把开关又翻回去，所以这里做一次硬去抖。
+    const now = Date.now();
+    if (now - (unit.lastToggleAt || 0) < 400) return;
+    unit.lastToggleAt = now;
+    const host = window.__antigravityXSkills;
+    if (typeof host !== 'function') {
+      flashSkillNote(document.getElementById(SKILL_BAR_ID), t('skillFailed'), true);
+      return;
+    }
+    // 乐观更新：搬目录是毫秒级操作，等回包再变色手感会发黏
+    unit.enabled = !unit.enabled;
+    unit.pending = true;
+    renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+    if (settingsActive) renderSettingsPanel();
+    try {
+      host(JSON.stringify({
+        action: 'toggle',
+        id,
+        enabled: unit.enabled,
+        requestId: 'skill-' + Date.now() + '-' + (++skillRequestSeq)
+      }));
+    } catch {
+      unit.enabled = !unit.enabled;
+      unit.pending = false;
+      renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+    }
+  }
+
+  function renderSkillBar(bar, units) {
+    if (!bar) return;
+    if (!units.length) {
+      bar.dataset.hidden = 'true';
+      bar.innerHTML = '';
+      return;
+    }
+    delete bar.dataset.hidden;
+    bar.innerHTML = units.map(u => \`
+      <button type="button" class="agx-skill-chip" data-skill="\${escapeHtml(u.id)}" data-on="\${u.enabled ? 'true' : 'false'}" data-pending="\${u.pending ? 'true' : 'false'}" title="\${escapeHtml(u.description || u.id)}">
+        <span class="agx-skill-dot"></span><span>\${escapeHtml(u.id)}</span>
+      </button>
+    \`).join('') + \`
+      <button type="button" class="agx-skill-gear" data-skill-settings title="\${escapeHtml(t('openSettings'))}">⚙</button>
+    \`;
+  }
+
+  function syncSkillBar() {
+    const container = findComposerContainer();
+    const units = skillUnitsToShow();
+    const existing = document.getElementById(SKILL_BAR_ID);
+    if (!container || !units.length) {
+      existing?.remove();
+      if (container) requestSkills(false);
+      return;
+    }
+    let bar = existing;
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = SKILL_BAR_ID;
+      bar.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const chip = e.target.closest?.('.agx-skill-chip');
+        if (chip) {
+          e.preventDefault();
+          toggleSkill(chip.dataset.skill);
+          return;
+        }
+        if (e.target.closest?.('.agx-skill-gear')) {
+          e.preventDefault();
+          openPluginSettings();
+        }
+      });
+    }
+    renderSkillBar(bar, units);
+    const host = container.parentElement || container;
+    // 输入框父级如果是横向 flex，开关条要独占一行，否则会被挤成一根细条
+    const parentStyle = getComputedStyle(host);
+    bar.style.flexBasis = parentStyle.display.includes('flex') && !parentStyle.flexDirection.startsWith('column')
+      ? '100%'
+      : '';
+    if (bar.parentElement !== host || bar.previousElementSibling !== container) {
+      host.insertBefore(bar, container.nextElementSibling);
+    }
+  }
+
+  window.__antigravityXSkillsResult = (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    state.skills.loading = false;
+    state.skills.scannedAt = Date.now();
+    if (Array.isArray(payload.units)) {
+      state.skills.units = payload.units.map(u => ({ ...u, pending: false }));
+    }
+    const bar = document.getElementById(SKILL_BAR_ID);
+    if (bar && payload.ok === false) flashSkillNote(bar, t('skillFailed'), true);
+    syncSkillBar();
+    if (settingsActive) renderSettingsPanel();
+  };
+
   const onComposerInput = () => {
     const btn = document.getElementById(ENHANCE_BTN_ID);
     if (!btn) return;
     btn.dataset.empty = getComposerText(findComposerEditor()).trim() ? 'false' : 'true';
+  };
+
+  // 悬停态自己算，不依赖浏览器内部的 :hover：
+  // 设置弹窗等浮层关闭后，Chromium 的 hover 状态可能不刷新，只看 :hover 会一直卡在展开态。
+  let hoverPointer = null;
+  const applyHoverFromPointer = () => {
+    const el = document.getElementById(WIDGET_ID);
+    if (!el || !hoverPointer) return;
+    const r = el.getBoundingClientRect();
+    const inside = r.width > 0 && r.height > 0
+      && hoverPointer.x >= r.left && hoverPointer.x <= r.right
+      && hoverPointer.y >= r.top && hoverPointer.y <= r.bottom;
+    if (inside) {
+      if (el.dataset.hover !== 'true') el.dataset.hover = 'true';
+    } else if (el.dataset.hover) {
+      delete el.dataset.hover;
+    }
+  };
+  // 直接在 mousemove 里算：窗口在后台时 requestAnimationFrame 会被节流甚至不触发，
+  // 用 rAF 节流会导致悬停态更新滞后（曾表现为收起动画不生效）。
+  const trackHover = (e) => {
+    hoverPointer = { x: e.clientX, y: e.clientY };
+    applyHoverFromPointer();
   };
 
   function ensureMounted() {
@@ -2190,6 +3371,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         if (!el) {
           el = document.createElement('div');
           el.id = WIDGET_ID;
+        }
+        // 卡片节点会跨版本重注入复用，监听器必须"只绑一次且按标记判断"，
+        // 否则旧版本留下的节点永远拿不到新的悬停/点击处理。
+        if (!el.__agxBound) {
+          el.__agxBound = true;
           el.addEventListener('click', (e) => {
             e.stopPropagation();
             if (typeof window.__antigravityXRefresh === 'function') {
@@ -2201,10 +3387,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           parent.insertBefore(el, parent.firstElementChild);
         }
         renderWidget(el);
+        // 重新插入后按最后一次指针位置校正悬停态，避免展开态丢失或卡住
+        if (hoverPointer) applyHoverFromPointer();
       }
     }
     syncBeam();
     syncEnhancer();
+    syncSkillBar();
     ensureSettingsEntry();
     maybeAutoCheckUpdate();
   }
@@ -2221,7 +3410,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     if (Array.isArray(mutations) && mutations.every(m =>
       m.target?.id === WIDGET_ID || m.target?.closest?.('#' + WIDGET_ID) ||
       m.target?.id === SETTINGS_PANEL_ID || m.target?.closest?.('#' + SETTINGS_PANEL_ID) ||
-      m.target?.id === ENHANCE_BTN_ID || m.target?.closest?.('#' + ENHANCE_BTN_ID)
+      m.target?.id === ENHANCE_BTN_ID || m.target?.closest?.('#' + ENHANCE_BTN_ID) ||
+      m.target?.id === SKILL_BAR_ID || m.target?.closest?.('#' + SKILL_BAR_ID)
     )) {
       return;
     }
@@ -2234,15 +3424,52 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   const observer = new MutationObserver(scheduleMount);
   observer.observe(document.body, { childList: true, subtree: true });
+  // 宿主切换浅色/深色时会改 body 的 class（theme-light ↔ theme-dark），
+  // 这里单独监听属性变化，用 rAF 合并抖动，避免每次都走完整挂载。
+  let schemeRaf = 0;
+  const onSchemeChange = () => {
+    if (schemeRaf) return;
+    schemeRaf = requestAnimationFrame(() => {
+      schemeRaf = 0;
+      const el = document.getElementById(WIDGET_ID);
+      const scheme = resolveScheme();
+      if (el && el.dataset.scheme !== scheme) {
+        el.dataset.scheme = scheme;
+        renderWidget(el, true);
+      }
+    });
+  };
+  const schemeObserver = new MutationObserver(onSchemeChange);
+  schemeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
+  const schemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)');
+  schemeMedia?.addEventListener?.('change', onSchemeChange);
   window.addEventListener('resize', scheduleMount);
   document.addEventListener('input', onComposerInput, true);
   document.addEventListener('scroll', scheduleEnhancePlace, true);
+  document.addEventListener('mousemove', trackHover, true);
+  const onPointerGone = () => {
+    hoverPointer = null;
+    const el = document.getElementById(WIDGET_ID);
+    if (el?.dataset.hover) delete el.dataset.hover;
+  };
+  // 注意不能加 capture：mouseleave 不冒泡但会在捕获阶段把"离开任意子元素"的事件都送到 document，
+  // 那样每次划过内部节点都会误清悬停态（表现为展开动画反复被打断）。
+  document.addEventListener('mouseleave', onPointerGone);
+  window.addEventListener('blur', onPointerGone);
 
   window.__antigravityXCleanup = () => {
     observer.disconnect();
+    schemeObserver.disconnect();
+    schemeMedia?.removeEventListener?.('change', onSchemeChange);
+    if (schemeRaf) cancelAnimationFrame(schemeRaf);
+    schemeRaf = 0;
     window.removeEventListener('resize', scheduleMount);
     document.removeEventListener('input', onComposerInput, true);
     document.removeEventListener('scroll', scheduleEnhancePlace, true);
+    document.removeEventListener('mousemove', trackHover, true);
+    document.removeEventListener('mouseleave', onPointerGone);
+    window.removeEventListener('blur', onPointerGone);
+    hoverPointer = null;
     if (enhancePlaceRaf) cancelAnimationFrame(enhancePlaceRaf);
     enhancePlaceRaf = null;
     if (enhanceFlashTimer) clearTimeout(enhanceFlashTimer);
@@ -2251,14 +3478,63 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     beamRaf = null;
     document.getElementById(BEAM_CANVAS_ID)?.remove();
     document.getElementById(ENHANCE_BTN_ID)?.remove();
+    document.getElementById(SKILL_BAR_ID)?.remove();
+    if (skillNoteTimer) clearTimeout(skillNoteTimer);
+    skillNoteTimer = null;
     document.getElementById(SETTINGS_NAV_ID)?.remove();
     document.getElementById(SETTINGS_PANEL_ID)?.remove();
     document.getElementById(UPDATE_TOAST_ID)?.remove();
+    // 卡片整块移除，连同它身上的监听器一起销毁，避免旧版本的 hover/click 逻辑残留
+    document.getElementById(WIDGET_ID)?.remove();
   };
 
   ensureMounted();
   return true;
 })()`;
+
+// 轻量健康探测：只读状态，不碰 DOM，用于判断"当前文档里挂载是否还在"。
+const MOUNT_PROBE_EXPR = `(() => {
+  const state = globalThis.__antigravityXState;
+  return {
+    version: state && typeof state.version === 'string' ? state.version : null,
+    ready: document.readyState,
+    href: String(location.href || '').slice(0, 200),
+    card: Boolean(document.getElementById('antigravity-x-card')),
+    hasData: Boolean(state && state.data)
+  };
+})()`;
+
+// 常驻挂载脚本：交给 Chromium 在"每个新文档"的 document-start 自动执行，
+// 页面重载、路由重建、渲染进程重建都由浏览器自己补挂，不再依赖 sidecar 的轮询时序。
+// 用数组拼接而不是模板字符串，避免把前端脚本里的 ${...} 提前展开。
+const MOUNT_BOOT_SOURCE = [
+  '(() => {',
+  '  if (globalThis.__antigravityXMountPending) return;',
+  '  globalThis.__antigravityXMountPending = true;',
+  '  const boot = () => {',
+  '    globalThis.__antigravityXMountPending = false;',
+  '    try {',
+  INJECTED_CLIENT_SCRIPT,
+  '    } catch (err) {',
+  "      try { console.error('[AntigravityX] mount failed', err); } catch {}",
+  '    }',
+  '  };',
+  "  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });",
+  '  else boot();',
+  '})();'
+].join('\n');
+
+// 注册前先在 Node 侧做一次语法校验：脚本拼错时宁可退回"只在附加时注入"，
+// 也不要让宿主拿到一段非法脚本导致整页新文档都抛错。
+const MOUNT_BOOT_VALID = (() => {
+  try {
+    new Function(MOUNT_BOOT_SOURCE);
+    return true;
+  } catch (err) {
+    logLine(`mount: boot source syntax error, fallback to attach-only injection: ${err?.message || err}`);
+    return false;
+  }
+})();
 
 class CdpSession {
   constructor(wsUrl, onRefreshRequest) {
@@ -2269,6 +3545,8 @@ class CdpSession {
     this.pending = new Map();
     this.ready = false;
     this.closed = false;
+    this.scriptId = null;
+    this.mounting = null;
   }
 
   connect() {
@@ -2278,15 +3556,27 @@ class CdpSession {
       ws.addEventListener('open', async () => {
         try {
           await this.send('Runtime.enable');
+          // Page 域用来注册常驻挂载脚本；个别目标不支持时降级为纯 Runtime 注入。
+          await this.send('Page.enable').catch(() => {});
           await this.send('Runtime.addBinding', { name: '__antigravityXRefresh' });
           await this.send('Runtime.addBinding', { name: '__antigravityXCheckUpdate' });
           await this.send('Runtime.addBinding', { name: '__antigravityXSaveSettings' });
           await this.send('Runtime.addBinding', { name: '__antigravityXSetComposerText' });
           await this.send('Runtime.addBinding', { name: '__antigravityXEnhancePrompt' });
-          await this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true });
+          await this.send('Runtime.addBinding', { name: '__antigravityXSkills' });
+          if (MOUNT_BOOT_VALID) {
+            const registered = await this.send('Page.addScriptToEvaluateOnNewDocument', { source: MOUNT_BOOT_SOURCE })
+              .catch((err) => {
+                logLine(`mount: persistent registration failed: ${err?.message || err}`);
+                return null;
+              });
+            this.scriptId = registered?.identifier || null;
+            // 打上"最新版本"标记，让历史上残留的旧常驻脚本在新文档里自动退出
+            await this.markBootVersion();
+          }
           this.ready = true;
-          await this.pushSettings();
-          if (latestModels.length) await this.pushModels(latestModels);
+          await this.mount('attach');
+          if (this.scriptId) logLine(`mount: persistent script registered (${this.scriptId})`);
           resolve();
         } catch (err) {
           reject(err);
@@ -2314,17 +3604,15 @@ class CdpSession {
           void applyComposerText(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXEnhancePrompt') {
           void handleEnhancePromptRequest(this, msg.params?.payload);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXSkills') {
+          void handleSkillsRequest(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.executionContextsCleared') {
-          // 页面重载/导航后上下文被清空，必须重新注入并重新推一次设置（新 origin 的 localStorage 是空的）
+          // 页面重载/导航后上下文被清空：常驻脚本会在新文档上自动挂载，
+          // 这里只做一次延迟探测补齐（覆盖宿主没走到 document-start 的极端情况）。
           setTimeout(() => {
             if (this.closed) return;
-            this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true })
-              .then(() => Promise.all([
-                this.pushSettings(),
-                latestModels.length ? this.pushModels(latestModels) : Promise.resolve()
-              ]))
-              .catch(() => {});
-          }, 500);
+            void this.ensureMounted().catch(() => {});
+          }, 800);
         }
       });
       ws.addEventListener('close', () => {
@@ -2392,8 +3680,84 @@ class CdpSession {
     }).catch(() => {});
   }
 
+  async pushSkills(payload) {
+    if (!this.ready || !payload) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXSkillsResult?.(${JSON.stringify(payload)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  // 幂等挂载：前端脚本自带版本守卫，重复调用只有第一次真正挂载，
+  // 挂载后立刻补推一次设置/模型/额度，避免重载后卡片空窗到下一个 20s 刷新。
+  mount(reason = 'manual') {
+    if (this.closed) return Promise.resolve(false);
+    if (this.mounting) return this.mounting;
+    this.mounting = (async () => {
+      try {
+        const res = await this.send('Runtime.evaluate', { expression: INJECTED_CLIENT_SCRIPT, returnByValue: true });
+        if (res?.exceptionDetails) {
+          throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'mount exception');
+        }
+        if (reason !== 'attach') logLine(`mount: re-mounted (${reason})`);
+        await this.pushPayload();
+        return true;
+      } catch (err) {
+        if (reason !== 'attach') logLine(`mount: failed (${reason}): ${err?.message || err}`);
+        throw err;
+      } finally {
+        this.mounting = null;
+      }
+    })();
+    return this.mounting;
+  }
+
+  async probe() {
+    if (!this.ready) return null;
+    const res = await this.send('Runtime.evaluate', { expression: MOUNT_PROBE_EXPR, returnByValue: true });
+    return res?.result?.value || null;
+  }
+
+  // 健康探测：只在脚本版本不符（重载丢了挂载 / 插件升级）时补挂，
+  // 避免每次轮询都把整段前端脚本重新执行一遍。
+  async ensureMounted() {
+    if (this.closed || !this.ready) return false;
+    let probe = null;
+    try {
+      probe = await this.probe();
+    } catch {
+      return false;
+    }
+    if (!probe) return false;
+    // 新文档还在加载：常驻脚本会在 DOMContentLoaded 自己挂，不必插手
+    if (probe.ready === 'loading') return false;
+    if (probe.version === WIDGET_VERSION) {
+      // 版本对但页面刚重建（没有宿主数据）时补推一次，避免卡片停在"加载中"等下个刷新周期
+      if (!probe.hasData) await this.pushPayload();
+      return true;
+    }
+    return this.mount(`version ${probe.version || 'missing'} -> ${WIDGET_VERSION}`);
+  }
+
+  async pushPayload() {
+    await this.pushSettings();
+    if (latestModels.length) await this.pushModels(latestModels);
+    if (latestQuota) await this.pushQuota(latestQuota);
+  }
+
+  // 页面里记下"当前最新版本"。每次版本更新都会多留一份常驻脚本（CDP 的注册 id 是会话级的，
+  // 跨会话删不掉），旧脚本靠这个标记在新文档里直接退出，不再抢着挂载旧界面。
+  async markBootVersion() {
+    await this.send('Runtime.evaluate', {
+      expression: `(() => { try { localStorage.setItem('antigravity-x-boot-version', ${JSON.stringify(WIDGET_VERSION)}); } catch {} })()`
+    }).catch(() => {});
+  }
+
   close() {
     this.closed = true;
+    // 常驻脚本故意保留在页面里：侧车重启/断开期间界面仍能自己挂载，
+    // 下次附加时由 pruneMountScripts 摘掉旧注册，不会累积。
+    this.scriptId = null;
     try { this.ws?.close(); } catch {}
   }
 }
@@ -2584,6 +3948,23 @@ async function handleEnhancePromptRequest(session, payload) {
   }
 }
 
+async function handleSkillsRequest(session, payload) {
+  let req = {};
+  try {
+    req = JSON.parse(String(payload || '')) || {};
+  } catch {
+    req = {};
+  }
+  if (req.action === 'toggle') {
+    // 宿主可能同时跑多个 sidecar 实例，同一个点击只让第一个进程真正搬目录
+    if (!claimScopedRequest('skill-toggle.json', `${req.id}:${req.enabled === true}`, 2000)) return;
+    const result = setSkillUnitEnabled(req.id, req.enabled === true);
+    await session.pushSkills({ ...result, units: result.units || listSkillUnits(), requestId: req.requestId });
+    return;
+  }
+  await session.pushSkills({ ok: true, units: listSkillUnits(), requestId: req.requestId });
+}
+
 function applySettingsFromClient(payload, source) {
   let patch;
   try {
@@ -2640,6 +4021,20 @@ async function refreshAndBroadcast() {
   }
 }
 
+const LOOPBACK_PAGE_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//;
+
+// 主窗口判定：应用 shell 走 / 或 /c/<会话>；插件 iframe、data: 占位页都不是挂载目标。
+function isHubPage(target) {
+  if (target?.type !== 'page') return false;
+  if (!LOOPBACK_PAGE_RE.test(String(target?.url || ''))) return false;
+  try {
+    const { pathname } = new URL(target.url);
+    return pathname === '/' || pathname.startsWith('/c/');
+  } catch {
+    return false;
+  }
+}
+
 async function syncTargets() {
   const portFile = getActivePortFile();
   const port = readDebugPort();
@@ -2660,11 +4055,14 @@ async function syncTargets() {
     return false;
   }
 
-  const validTargets = (Array.isArray(targets) ? targets : []).filter(t =>
+  const candidates = (Array.isArray(targets) ? targets : []).filter(t =>
     t?.type === 'page' &&
     t?.webSocketDebuggerUrl &&
-    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(t.url || '')
+    LOOPBACK_PAGE_RE.test(t.url || '')
   );
+  // 优先只挂主窗口；匹配不到时退回全部本地页面，保持旧行为不退化
+  const hubs = candidates.filter(isHubPage);
+  const validTargets = hubs.length ? hubs : candidates;
   if (validTargets.length > 0) {
     lastLoggedPortState = `CDP ready on port ${port}`;
     markRelaunchSuccess();
@@ -2679,7 +4077,17 @@ async function syncTargets() {
   }
 
   for (const t of validTargets) {
-    if (sessions.has(t.id)) continue;
+    const existing = sessions.get(t.id);
+    if (existing) {
+      if (existing.wsUrl !== t.webSocketDebuggerUrl) {
+        existing.close();
+        sessions.delete(t.id);
+      } else {
+        // 常驻脚本负责新文档；这里只做轻量健康探测，必要时补挂
+        void existing.ensureMounted().catch(() => {});
+        continue;
+      }
+    }
     const session = new CdpSession(t.webSocketDebuggerUrl, () => {
       void refreshAndBroadcast();
     });
