@@ -2890,8 +2890,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       if (!groupData) return '';
       const body = \`
           <div class="gq-group-title">\${title}</div>
-          \${renderRow(compact ? shortTitle + ' 5h' : t('fiveHour'), groupData.fiveHour)}
           \${renderRow(compact ? shortTitle + ' 7d' : t('weekly'), groupData.weekly)}
+          \${renderRow(compact ? shortTitle + ' 5h' : t('fiveHour'), groupData.fiveHour)}
       \`;
       // 悬停分组多包一层，供 grid 行高过渡做裁剪（0fr → 1fr）
       if (extraClass === 'gq-hover-group') {

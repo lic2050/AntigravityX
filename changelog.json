@@ -5,6 +5,20 @@
   },
   "releases": [
     {
+      "version": "1.11.1",
+      "date": "2026-12-10",
+      "notes": {
+        "zh": [
+          "调整额度卡片展示顺序：本周额度在上，5 小时额度在下",
+          "更新中英双语 README 文档与 4 张最新核心功能界面截图"
+        ],
+        "en": [
+          "Swapped quota row order: weekly quota on top, 5-hour quota below",
+          "Updated bilingual README documentation and 4 latest core feature screenshots"
+        ]
+      }
+    },
+    {
       "version": "1.11.0",
       "date": "2026-12-10",
       "notes": {

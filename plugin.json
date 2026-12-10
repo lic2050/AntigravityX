@@ -1,7 +1,7 @@
 {
   "name": "antigravity-x",
   "displayName": "AntigravityX",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "description": "Display Gemini & Claude/GPT 5-hour and weekly remaining quota above the bottom-left settings button, with an AI working composer glow beam, composer skill switches and EN/ZH settings.",
   "repository": "https://github.com/lic2050/AntigravityX"
 }
