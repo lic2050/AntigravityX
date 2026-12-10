@@ -1,7 +1,13 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, readlinkSync, readSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync
+} from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 const POLL_QUOTA_MS = 20_000;
@@ -12,10 +18,31 @@ const RELAUNCH_VERIFY_MS = 45_000;
 const RELAUNCH_RETRY_GAP_MS = 20_000;
 const LOG_MAX_BYTES = 256 * 1024;
 const HAS_DEBUG_PORT_RE = /(?:^|\s)--remote-debugging-port(?:=\S+|\s+\d+|\b)/;
+const REPO_URL = 'https://github.com/lic2050/AntigravityX';
 const REPO_RAW_BASE = 'https://raw.githubusercontent.com/lic2050/AntigravityX/main/';
 
 const SIDECAR_DIR = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_DIR = join(SIDECAR_DIR, '..', '..');
+
+function extractReleaseNote(parsed, preferVersion = '') {
+  const list = Array.isArray(parsed?.releases) ? parsed.releases : [];
+  if (!list.length) return null;
+  const picked = (preferVersion && list.find(r => String(r?.version || '').trim() === preferVersion)) || list[0];
+  const version = String(picked?.version || '').trim();
+  const zh = Array.isArray(picked?.notes?.zh) ? picked.notes.zh.filter(s => typeof s === 'string' && s.trim()) : [];
+  const en = Array.isArray(picked?.notes?.en) ? picked.notes.en.filter(s => typeof s === 'string' && s.trim()) : [];
+  if (!version || (!zh.length && !en.length)) return null;
+  return { version, date: String(picked?.date || '').trim(), notes: { zh, en } };
+}
+
+function readLocalReleaseNote() {
+  try {
+    const parsed = JSON.parse(readFileSync(join(PLUGIN_DIR, 'changelog.json'), 'utf8'));
+    return extractReleaseNote(parsed, WIDGET_VERSION);
+  } catch {
+    return null;
+  }
+}
 
 function readPluginManifest() {
   try {
@@ -33,6 +60,7 @@ function resolveWidgetVersion() {
 }
 
 const WIDGET_VERSION = resolveWidgetVersion();
+const LOCAL_RELEASE_NOTE = readLocalReleaseNote();
 
 function getPluginDataDir() {
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-x');
@@ -226,6 +254,58 @@ function safeReaddir(dir) {
   try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; }
 }
 
+function hasAnyFile(dir) {
+  if (!existsSync(dir)) return false;
+  for (const ent of safeReaddir(dir)) {
+    if (ent.isDirectory()) {
+      if (hasAnyFile(join(dir, ent.name))) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Windows 下宿主正通过 ReadDirectoryChangesW 监听插件目录时，renameSync(dir) 会报 EPERM，
+// 但目录内文件可自由搬移；退化为递归迁移文件并尽量清理空目录（残留空壳不影响加载与识别）。
+function moveTree(from, to) {
+  mkdirSync(dirname(to), { recursive: true });
+  if (!existsSync(to)) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES', 'EXDEV'].includes(err?.code)) throw err;
+    }
+  }
+  mkdirSync(to, { recursive: true });
+  for (const ent of safeReaddir(from)) {
+    const srcPath = join(from, ent.name);
+    const dstPath = join(to, ent.name);
+    const st = lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      try {
+        renameSync(srcPath, dstPath);
+      } catch {
+        const target = readlinkSync(srcPath);
+        try { unlinkSync(dstPath); } catch {}
+        symlinkSync(target, dstPath);
+        unlinkSync(srcPath);
+      }
+    } else if (st.isDirectory()) {
+      moveTree(srcPath, dstPath);
+    } else {
+      try {
+        renameSync(srcPath, dstPath);
+      } catch {
+        copyFileSync(srcPath, dstPath);
+        unlinkSync(srcPath);
+      }
+    }
+  }
+  try { rmdirSync(from); } catch {}
+}
+
 function readFrontmatter(file) {
   try {
     const raw = readFileSync(file, 'utf8').slice(0, 4000);
@@ -292,9 +372,9 @@ function collectSkillSources() {
           out.push({ kind, name, enabled, description: readSkillDescription(abs) });
           continue;
         }
-        // 插件只有带 rules/ 或 skills/ 才会影响模型行为，纯 sidecar 插件不列
-        const hasRules = existsSync(join(abs, 'rules'));
-        const hasSkills = existsSync(join(abs, 'skills'));
+        // 插件只有带实际 rules/ 或 skills/ 文件才会影响模型行为（空壳目录是 Windows 锁定残留）
+        const hasRules = hasAnyFile(join(abs, 'rules'));
+        const hasSkills = hasAnyFile(join(abs, 'skills'));
         if (!hasRules && !hasSkills) continue;
         // 带 sidecar 的插件搬目录会把正在跑的进程变成孤儿，直接不提供开关
         if (existsSync(join(abs, 'sidecars'))) continue;
@@ -342,12 +422,11 @@ function setSkillUnitEnabled(id, enabled) {
     if (src.enabled === enabled) continue;
     const from = join(enabled ? SKILL_DIRS[src.kind].stash : SKILL_DIRS[src.kind].live, name);
     const to = join(enabled ? SKILL_DIRS[src.kind].live : SKILL_DIRS[src.kind].stash, name);
-    if (!existsSync(from)) { failed.push(`${src.kind}:missing`); continue; }
-    // 两边同时存在时绝不覆盖：宁可报错让用户手工合并，也不能丢掉一份 skill
-    if (existsSync(to)) { failed.push(`${src.kind}:exists`); continue; }
+    if (!hasAnyFile(from)) { failed.push(`${src.kind}:missing`); continue; }
+    // 两边同时存在实质文件时绝不覆盖；若目标只是上次卸载留下的空壳目录则允许合并还原
+    if (hasAnyFile(to)) { failed.push(`${src.kind}:exists`); continue; }
     try {
-      mkdirSync(dirname(to), { recursive: true });
-      renameSync(from, to);
+      moveTree(from, to);
       moved.push(src.kind);
     } catch (err) {
       failed.push(`${src.kind}:${err?.code || 'error'}`);
@@ -622,8 +701,130 @@ function compareVersions(a, b) {
   return 0;
 }
 
+function resolveHttpProxyUrl() {
+  const envProxy = process.env.HTTPS_PROXY || process.env.https_proxy
+    || process.env.HTTP_PROXY || process.env.http_proxy
+    || process.env.ALL_PROXY || process.env.all_proxy || '';
+  if (envProxy.trim()) return envProxy.trim();
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'], {
+        encoding: 'utf8', timeout: 2000, windowsHide: true
+      });
+      if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out)) return '';
+      const m = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+      if (!m) return '';
+      const raw = m[1].trim();
+      if (!raw.includes('=')) return raw;
+      const parts = Object.fromEntries(raw.split(';').map(s => s.split('=')).filter(kv => kv.length === 2));
+      return (parts.https || parts.http || '').trim();
+    } catch { return ''; }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000 });
+      const get = (k) => out.match(new RegExp(`\\b${k}\\s*:\\s*([^\\r\\n]+)`))?.[1]?.trim() || '';
+      if (get('HTTPSEnable') === '1' && get('HTTPSProxy') && get('HTTPSPort')) {
+        return `http://${get('HTTPSProxy')}:${get('HTTPSPort')}`;
+      }
+      if (get('HTTPEnable') === '1' && get('HTTPProxy') && get('HTTPPort')) {
+        return `http://${get('HTTPProxy')}:${get('HTTPPort')}`;
+      }
+    } catch { return ''; }
+  }
+  return '';
+}
+
+function fetchHttpsViaProxy(targetUrl, proxyRaw, timeoutMs = 8000, redirects = 0) {
+  const proxyUrl = new URL(/^[a-z]+:\/\//i.test(proxyRaw) ? proxyRaw : `http://${proxyRaw}`);
+  if (proxyUrl.protocol !== 'http:' && proxyUrl.protocol !== 'https:') return null;
+  const target = new URL(targetUrl);
+  const targetPort = Number(target.port) || 443;
+  const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
+  const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+  const auth = proxyUrl.username || proxyUrl.password
+    ? 'Basic ' + Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')
+    : '';
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeSocket = null;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      try { activeSocket?.destroy(); } catch {}
+      done(reject, new Error('Request timeout'));
+    }, timeoutMs);
+
+    const connectReq = proxyTransport.request({
+      host: proxyUrl.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+      headers: {
+        Host: `${target.hostname}:${targetPort}`,
+        ...(auth ? { 'Proxy-Authorization': auth } : {})
+      }
+    });
+    connectReq.on('connect', (res, socket) => {
+      activeSocket = socket;
+      if (res.statusCode !== 200) {
+        try { socket.destroy(); } catch {}
+        return done(reject, new Error(`Proxy CONNECT HTTP ${res.statusCode}`));
+      }
+      const tlsSock = tls.connect({ socket, servername: target.hostname }, () => {
+        const req = https.request({
+          host: target.hostname,
+          port: targetPort,
+          path: target.pathname + target.search,
+          method: 'GET',
+          createConnection: () => tlsSock,
+          headers: { 'cache-control': 'no-cache', 'user-agent': 'AntigravityX' }
+        }, (resp) => {
+          if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location && redirects < 3) {
+            resp.resume();
+            const nextUrl = new URL(resp.headers.location, target).toString();
+            return done(resolve, fetchHttpsViaProxy(nextUrl, proxyRaw, timeoutMs, redirects + 1));
+          }
+          const chunks = [];
+          resp.on('data', (c) => chunks.push(c));
+          resp.on('end', () => {
+            if (resp.statusCode < 200 || resp.statusCode >= 300) {
+              return done(reject, new Error('HTTP ' + resp.statusCode));
+            }
+            done(resolve, Buffer.concat(chunks).toString('utf8'));
+          });
+        });
+        req.on('error', (err) => done(reject, err));
+        req.end();
+      });
+      tlsSock.on('error', (err) => done(reject, err));
+    });
+    connectReq.on('error', (err) => {
+      err.isProxyConnectError = true;
+      done(reject, err);
+    });
+    connectReq.end();
+  });
+}
+
 async function fetchRaw(path) {
-  const res = await fetch(REPO_RAW_BASE + path, {
+  const url = REPO_RAW_BASE + path;
+  const proxyUrl = resolveHttpProxyUrl();
+  if (proxyUrl) {
+    try {
+      const proxied = fetchHttpsViaProxy(url, proxyUrl, 8000);
+      if (proxied) return await proxied;
+    } catch (err) {
+      // 仅在代理服务未启动（ECONNREFUSED）时回退直连，避免死代理阻断可直连环境
+      if (err?.code !== 'ECONNREFUSED') throw err;
+    }
+  }
+  const res = await fetch(url, {
     signal: AbortSignal.timeout(8000),
     headers: { 'cache-control': 'no-cache' }
   });
@@ -632,18 +833,32 @@ async function fetchRaw(path) {
 }
 
 async function checkForUpdate() {
-  const manifest = JSON.parse(await fetchRaw('plugin.json'));
+  const [manifestRaw, changelogRaw] = await Promise.all([
+    fetchRaw('plugin.json'),
+    fetchRaw('changelog.json').catch(() => null)
+  ]);
+  const manifest = JSON.parse(manifestRaw);
   const latest = typeof manifest.version === 'string' ? manifest.version.trim() : '';
   if (!/^\d+\.\d+\.\d+$/.test(latest)) throw new Error('Invalid version in plugin.json');
-  return { current: WIDGET_VERSION, latest, hasUpdate: compareVersions(WIDGET_VERSION, latest) < 0 };
+  let releaseNote = null;
+  if (changelogRaw) {
+    try { releaseNote = extractReleaseNote(JSON.parse(changelogRaw), latest); } catch {}
+  }
+  return {
+    current: WIDGET_VERSION,
+    latest,
+    hasUpdate: compareVersions(WIDGET_VERSION, latest) < 0,
+    releaseNote
+  };
 }
 
 // 以本文件所在目录为安装目录（不依赖 cwd）；先全部下载校验再逐个原子替换，避免半成品
 async function installUpdate(latest) {
-  const [mainSrc, sidecarCfg, pluginCfg] = await Promise.all([
+  const [mainSrc, sidecarCfg, pluginCfg, changelogRaw] = await Promise.all([
     fetchRaw('sidecars/quota-bar/main.mjs'),
     fetchRaw('sidecars/quota-bar/sidecar.json'),
-    fetchRaw('plugin.json')
+    fetchRaw('plugin.json'),
+    fetchRaw('changelog.json').catch(() => null)
   ]);
   if (JSON.parse(pluginCfg).version !== latest) throw new Error('Manifest version mismatch');
   if (!mainSrc.includes('INJECTED_CLIENT_SCRIPT')) throw new Error('Unexpected main.mjs');
@@ -652,6 +867,7 @@ async function installUpdate(latest) {
   const writes = [
     [join(sidecarDir, 'main.mjs'), mainSrc],
     [join(sidecarDir, 'sidecar.json'), sidecarCfg],
+    ...(changelogRaw ? [[join(PLUGIN_DIR, 'changelog.json'), changelogRaw]] : []),
     [join(PLUGIN_DIR, 'plugin.json'), pluginCfg]
   ];
   for (const [file, content] of writes) {
@@ -693,12 +909,325 @@ const AUTO_MODEL_PRIORITY = [
 ];
 
 const ENHANCE_SYSTEM_PROMPT = [
-  'You are an expert prompt engineer.',
-  'Rewrite the user draft into a clear, specific, well-structured prompt in the SAME language as the draft.',
-  'Preserve all original intent, technical terms, file paths, symbols, constraints, and examples.',
-  'Do NOT answer, execute, or explain the task. Do NOT add greetings or meta commentary.',
-  'Output ONLY the enhanced prompt text itself, without wrapping the entire output in a markdown code fence.'
-].join(' ');
+  'You are an expert software engineering prompt engineer.',
+  'Rewrite the text inside <user_draft> into a clear, specific, well-structured, actionable prompt in the EXACT same language as <user_draft>.',
+  'Context rules:',
+  '- <project_context> and <conversation_context> may be provided as optional background.',
+  '- ONLY incorporate details from those contexts when they are directly relevant to <user_draft> (for example, resolving ambiguous pronouns like "here", "this bug", "that button", or supplying exact file paths, symbol names, tech stack, or project rules mentioned/implied by the draft).',
+  '- NEVER force unrelated project files, rules, or past topics into the prompt. If <user_draft> is a standalone question unrelated to the project or conversation, ignore the contexts.',
+  'Rewrite rules:',
+  '- Strictly preserve the user original intent, scope, technical terms, paths, code snippets, and constraints; do NOT expand scope or invent files/APIs not present in the context.',
+  '- Turn vague or colloquial wording into concise, concrete, structured instructions proportional to task complexity.',
+  '- Do NOT answer, execute, or explain the task. Do NOT add greetings, XML tags, or meta commentary.',
+  '- Output ONLY the enhanced prompt text itself, without wrapping the entire output in a markdown code fence.'
+].join('\n');
+
+const ENHANCE_IGNORE_DIRS = new Set([
+  '.git', 'node_modules', 'dist', 'build', 'out', '.next', '.nuxt', 'target',
+  'vendor', '__pycache__', '.venv', 'venv', '.idea', '.vscode', '.gradle',
+  'coverage', 'bin', 'obj', '.cache', '.turbo'
+]);
+
+function truncateText(str, maxLen) {
+  const s = String(str || '').trim();
+  if (s.length <= maxLen) return s;
+  return s.slice(0, Math.max(0, maxLen - 1)).trimEnd() + '…';
+}
+
+function safeFileUrlToPath(uri) {
+  try {
+    if (!uri || typeof uri !== 'string') return '';
+    if (uri.startsWith('file://')) return fileURLToPath(uri);
+    return uri;
+  } catch {
+    return '';
+  }
+}
+
+async function resolveSessionWorkspace(conversationId, projectId) {
+  try {
+    const data = await callLanguageServer('GetAllCascadeTrajectories', {}, 4000);
+    const summaries = data?.trajectorySummaries;
+    if (!summaries || typeof summaries !== 'object') return { workspaceDir: '', title: '' };
+
+    const extractWorkspace = (entry) => {
+      const candidates = [
+        ...(Array.isArray(entry?.workspaces) ? entry.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
+        ...(Array.isArray(entry?.trajectoryMetadata?.workspaces) ? entry.trajectoryMetadata.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
+        ...(Array.isArray(entry?.trajectoryMetadata?.workspaceUris) ? entry.trajectoryMetadata.workspaceUris : [])
+      ];
+      for (const uri of candidates) {
+        const p = safeFileUrlToPath(uri);
+        if (p && existsSync(p)) return p;
+      }
+      return '';
+    };
+
+    if (conversationId && summaries[conversationId]) {
+      const cur = summaries[conversationId];
+      const title = String(cur?.annotations?.title || cur?.summary || '').trim();
+      const workspaceDir = extractWorkspace(cur);
+      if (workspaceDir || title) return { workspaceDir, title };
+    }
+    if (projectId) {
+      const matched = Object.values(summaries)
+        .filter(s => s?.trajectoryMetadata?.projectId === projectId)
+        .sort((a, b) => String(b?.lastModifiedTime || '').localeCompare(String(a?.lastModifiedTime || '')));
+      for (const entry of matched) {
+        const workspaceDir = extractWorkspace(entry);
+        if (workspaceDir) return { workspaceDir, title: '' };
+      }
+    }
+  } catch {}
+  return { workspaceDir: '', title: '' };
+}
+
+function extractDraftTokens(draft) {
+  const tokens = new Set();
+  for (const m of String(draft || '').matchAll(/[a-zA-Z0-9_.-]{3,}/g)) {
+    tokens.add(m[0].toLowerCase());
+  }
+  return [...tokens].slice(0, 12);
+}
+
+function summarizeTechStack(workspaceDir) {
+  const parts = [];
+  const tryJson = (name) => {
+    try { return JSON.parse(readFileSync(join(workspaceDir, name), 'utf8')); } catch { return null; }
+  };
+  const pkg = tryJson('package.json');
+  if (pkg) {
+    const deps = Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }).slice(0, 18);
+    const scripts = Object.keys(pkg.scripts || {}).slice(0, 10);
+    parts.push(`Node/JS package "${pkg.name || basename(workspaceDir)}"` +
+      (pkg.description ? ` (${truncateText(pkg.description, 100)})` : '') +
+      (deps.length ? `; deps: ${deps.join(', ')}` : '') +
+      (scripts.length ? `; scripts: ${scripts.join(', ')}` : ''));
+  }
+  const plugin = tryJson('plugin.json');
+  if (plugin) {
+    parts.push(`Antigravity plugin "${plugin.displayName || plugin.name || ''}" v${plugin.version || ''}` +
+      (plugin.description ? ` (${truncateText(plugin.description, 120)})` : ''));
+  }
+  const textManifests = [
+    ['pyproject.toml', 'Python (pyproject.toml)'],
+    ['Cargo.toml', 'Rust (Cargo.toml)'],
+    ['go.mod', 'Go (go.mod)'],
+    ['pubspec.yaml', 'Flutter/Dart (pubspec.yaml)'],
+    ['build.gradle.kts', 'Gradle Kotlin'],
+    ['build.gradle', 'Gradle'],
+    ['pom.xml', 'Maven/Java'],
+    ['composer.json', 'PHP (composer.json)']
+  ];
+  for (const [file, label] of textManifests) {
+    const abs = join(workspaceDir, file);
+    if (!existsSync(abs)) continue;
+    try {
+      const head = readFileSync(abs, 'utf8').split(/\r?\n/).slice(0, 18).map(l => l.trim()).filter(Boolean).join(' | ');
+      parts.push(`${label}: ${truncateText(head, 220)}`);
+    } catch {
+      parts.push(label);
+    }
+  }
+  if (existsSync(join(workspaceDir, 'tsconfig.json'))) parts.push('TypeScript (tsconfig.json)');
+  return parts.join('\n');
+}
+
+function collectProjectPaths(workspaceDir, draftTokens) {
+  const files = [];
+  const walk = (dir, depth) => {
+    if (files.length >= 120) return;
+    for (const ent of safeReaddir(dir)) {
+      if (files.length >= 120) break;
+      const name = ent.name;
+      if (!name || ENHANCE_IGNORE_DIRS.has(name)) continue;
+      if (name.startsWith('.') && !['.gitignore', '.env.example', '.cursorrules'].includes(name)) continue;
+      const abs = join(dir, name);
+      const rel = relative(workspaceDir, abs).replace(/\\/g, '/');
+      if (ent.isDirectory()) {
+        files.push(rel + '/');
+        if (depth < 2) walk(abs, depth + 1);
+      } else {
+        files.push(rel);
+      }
+    }
+  };
+  walk(workspaceDir, 0);
+  if (draftTokens.length) {
+    files.sort((a, b) => {
+      const la = a.toLowerCase();
+      const lb = b.toLowerCase();
+      const sa = draftTokens.some(tk => la.includes(tk)) ? 0 : 1;
+      const sb = draftTokens.some(tk => lb.includes(tk)) ? 0 : 1;
+      return sa - sb;
+    });
+  }
+  return files.slice(0, 45);
+}
+
+function buildProjectContext(workspaceDir, draft) {
+  if (!workspaceDir || !existsSync(workspaceDir)) return '';
+  const sections = [`Project: ${basename(workspaceDir)} (${workspaceDir.replace(/\\/g, '/')})`];
+  const stack = summarizeTechStack(workspaceDir);
+  if (stack) sections.push(`Tech Stack:\n${stack}`);
+
+  const paths = collectProjectPaths(workspaceDir, extractDraftTokens(draft));
+  if (paths.length) sections.push(`Key Paths:\n${paths.join(', ')}`);
+
+  if (existsSync(join(workspaceDir, '.git'))) {
+    try {
+      const status = execFileSync('git', ['status', '--short'], {
+        cwd: workspaceDir, encoding: 'utf8', timeout: 800, windowsHide: true
+      }).split(/\r?\n/).map(s => s.trimEnd()).filter(Boolean).slice(0, 10);
+      if (status.length) sections.push(`Modified in Git:\n${status.join('\n')}`);
+    } catch {}
+  }
+
+  let rulesAdded = false;
+  for (const doc of ['AGENTS.md', 'CLAUDE.md', '.cursorrules', '.github/copilot-instructions.md']) {
+    const abs = join(workspaceDir, doc);
+    if (!existsSync(abs)) continue;
+    try {
+      const text = readFileSync(abs, 'utf8').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (text) {
+        sections.push(`Project Guidelines (${doc}):\n${truncateText(text, 850)}`);
+        rulesAdded = true;
+        break;
+      }
+    } catch {}
+  }
+  if (!rulesAdded) {
+    for (const readme of ['README_zh-CN.md', 'README.md']) {
+      const abs = join(workspaceDir, readme);
+      if (!existsSync(abs)) continue;
+      try {
+        const text = readFileSync(abs, 'utf8').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+        if (text) {
+          sections.push(`Overview (${readme}):\n${truncateText(text, 450)}`);
+          break;
+        }
+      } catch {}
+    }
+  }
+  return truncateText(sections.join('\n\n'), 2300);
+}
+
+function readTailText(filePath, maxBytes = 512 * 1024) {
+  const size = statSync(filePath).size;
+  if (size <= maxBytes) return readFileSync(filePath, 'utf8');
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    readSync(fd, buf, 0, maxBytes, size - maxBytes);
+    const text = buf.toString('utf8');
+    const nl = text.indexOf('\n');
+    return nl >= 0 ? text.slice(nl + 1) : text;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function normalizePathForContext(rawPath, workspaceDir) {
+  const clean = String(rawPath || '').trim().replace(/^file:\/\/\/?/i, '');
+  if (!clean) return '';
+  if (workspaceDir) {
+    const normWs = workspaceDir.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
+    const normP = clean.replace(/\\/g, '/');
+    if (normP.toLowerCase().startsWith(normWs + '/')) {
+      return normP.slice(normWs.length + 1);
+    }
+  }
+  return clean.replace(/\\/g, '/');
+}
+
+function buildConversationContext(conversationId, workspaceDir, sessionTitle) {
+  const sections = [];
+  if (sessionTitle) sections.push(`Session Title: ${truncateText(sessionTitle, 120)}`);
+  if (!conversationId || !/^[a-zA-Z0-9_-]+$/.test(conversationId)) {
+    return sections.join('\n');
+  }
+  const transcriptFile = join(homedir(), '.gemini', 'antigravity', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!existsSync(transcriptFile)) return sections.join('\n');
+
+  let lines = [];
+  try {
+    lines = readTailText(transcriptFile, 512 * 1024).split(/\r?\n/).filter(Boolean);
+  } catch {
+    return sections.join('\n');
+  }
+
+  const turns = [];
+  let currentTurn = null;
+  const recentFiles = [];
+  const seenFiles = new Set();
+  const pushFile = (p) => {
+    const norm = normalizePathForContext(p, workspaceDir);
+    if (!norm || seenFiles.has(norm)) return;
+    seenFiles.add(norm);
+    recentFiles.push(norm);
+  };
+
+  for (const line of lines) {
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
+      const m = obj.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+      const userText = (m ? m[1] : obj.content.split('<ADDITIONAL_METADATA>')[0]).trim();
+      if (userText) {
+        currentTurn = { user: truncateText(userText, 320), assistant: '', fallbackAssistant: '' };
+        turns.push(currentTurn);
+      }
+    } else if (obj.type === 'PLANNER_RESPONSE') {
+      const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+      if (hasTools) {
+        for (const tc of obj.tool_calls) {
+          const a = tc?.args;
+          if (a?.Path) pushFile(a.Path);
+          if (a?.TargetFile) pushFile(a.TargetFile);
+          if (a?.AbsolutePath) pushFile(a.AbsolutePath);
+        }
+      }
+      if (currentTurn && typeof obj.content === 'string' && obj.content.trim()) {
+        // 清理长 file:/// 链接，保留简洁路径与结论文本
+        const compact = obj.content.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/g, '$1').trim();
+        if (!hasTools) currentTurn.assistant = truncateText(compact, 420);
+        else currentTurn.fallbackAssistant = truncateText(compact, 240);
+      }
+    }
+  }
+
+  const recentTurns = turns.slice(-4);
+  if (recentFiles.length) {
+    sections.push(`Recently Referenced Files: ${recentFiles.slice(-10).join(', ')}`);
+  }
+  const symbols = new Set();
+  for (const turn of recentTurns) {
+    const combined = `${turn.user}\n${turn.assistant || turn.fallbackAssistant}`;
+    for (const m of combined.matchAll(/`([a-zA-Z_$][a-zA-Z0-9_$.-]{2,40})`/g)) {
+      symbols.add(m[1]);
+      if (symbols.size >= 16) break;
+    }
+  }
+  if (symbols.size) {
+    sections.push(`Recent Symbols/Identifiers: ${[...symbols].join(', ')}`);
+  }
+  if (recentTurns.length) {
+    const formatted = recentTurns.map((t, idx) => {
+      const reply = t.assistant || t.fallbackAssistant;
+      return `Turn ${idx + 1}:\nUser: ${t.user}` + (reply ? `\nAssistant: ${reply}` : '');
+    }).join('\n\n');
+    sections.push(`Recent Conversation:\n${formatted}`);
+  }
+  return truncateText(sections.join('\n\n'), 2400);
+}
+
+function buildEnhanceUserPrompt(draft, projectCtx, convCtx) {
+  const blocks = [];
+  if (projectCtx) blocks.push(`<project_context>\n${projectCtx}\n</project_context>`);
+  if (convCtx) blocks.push(`<conversation_context>\n${convCtx}\n</conversation_context>`);
+  blocks.push(`<user_draft>\n${draft}\n</user_draft>`);
+  return blocks.join('\n\n');
+}
 
 async function callLanguageServer(method, body = {}, timeoutMs = 8000) {
   const address = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
@@ -803,6 +1332,8 @@ async function fetchAllQuotas() {
 // 注入到 Antigravity Electron 渲染进程的前端脚本（幂等、防重复挂载、支持中英双语、设置页入口与流光动画）
 const INJECTED_CLIENT_SCRIPT = `(() => {
   const VERSION = ${JSON.stringify(WIDGET_VERSION)};
+  const REPO_HOME_URL = ${JSON.stringify(REPO_URL)};
+  const INITIAL_RELEASE_NOTE = ${JSON.stringify(LOCAL_RELEASE_NOTE)};
   const cmpVersion = (a, b) => {
     const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
     const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
@@ -847,6 +1378,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const LEGACY_SETTINGS_STORAGE_KEY = 'gemini-quota-settings-v1';
   const UPDATE_TOAST_ID = 'antigravity-x-update-toast';
   const ENHANCE_BTN_ID = 'antigravity-x-enhance-btn';
+  const ENHANCE_UNDO_ID = 'antigravity-x-enhance-undo';
   const SKILL_BAR_ID = 'antigravity-x-skill-bar';
   const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
   const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
@@ -866,7 +1398,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       settingsTitle: 'AntigravityX 设置',
       settingsSubtitle: '管理左下角模型额度展示规则、语言与 AI 工作时输入框流光效果。',
       masterLabel: '启用 AntigravityX',
-      masterDesc: '总开关。开启后才能修改下方配置；关闭后将隐藏额度卡片并停用流光。',
+      masterDesc: '所有增强模块已就绪，选择下方分类快速定制。',
+      masterDescOff: '总开关已关闭，所有功能与标签页已隐藏。',
+      tabQuota: '额度卡片',
+      tabComposer: '输入框',
+      tabGeneral: '通用',
       langLabel: '界面语言',
       langDesc: '切换额度卡片与设置面板的显示语言。',
       langAuto: '跟随系统',
@@ -906,6 +1442,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       updateLabel: '检查更新',
       updateDesc: '检查 GitHub 上的新版本，当前版本',
       checkUpdate: '检查更新',
+      openGithub: 'GitHub',
+      releaseNotesTitle: '最新版本更新说明',
       autoUpdateLabel: '自动检查更新',
       autoUpdateDesc: '每 6 小时自动检查一次，有新版时提示一次。',
       updateChecking: '检查中…',
@@ -923,17 +1461,22 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       enhanceModelDesc: '选择用于优化提示词的 Antigravity 内置模型。',
       enhanceModelAuto: '自动（推荐快速模型）',
       enhanceAction: '增强提示词',
-      enhanceLoading: '模型优化中…',
+      enhanceReAction: '重新增强当前内容',
+      enhanceLoading: '模型优化中…（点击取消）',
+      enhanceCancelled: '已取消优化',
+      enhanceStale: '输入框已改动，未覆盖内容',
       enhanceUndo: '还原原文',
+      enhanceRestored: '已还原原文',
       enhanceEmpty: '先在输入框写点内容',
-      enhanceDone: '已增强，再次点击还原',
+      enhanceDone: '已结合上下文增强，点击 ↺ 还原',
       enhanceFailed: '写入输入框失败，请重试',
       enhanceModelFailed: '模型优化失败，请重试',
       skillBarLabel: '输入框 Skill 开关',
       skillBarDesc: '在聊天输入框下方显示 skill 开关，随时启停 PonyTail 这类会改变写码风格的规则。',
       skillListLabel: '已添加的开关',
       skillListDesc: '这些会显示在输入框下方；点「添加」扫描并选择要加入的 skill。',
-      skillAdd: '添加',
+      skillAdd: '+ 添加',
+      skillClosePicker: '收起',
       skillRemove: '移除',
       skillScanning: '扫描中…',
       skillPickerEmpty: '没有可添加的 skill',
@@ -959,7 +1502,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       settingsTitle: 'AntigravityX Settings',
       settingsSubtitle: 'Configure sidebar quota display, language, and AI working composer glow.',
       masterLabel: 'Enable AntigravityX',
-      masterDesc: 'Master switch. Enable to configure options below; disabling hides the card and stops the glow.',
+      masterDesc: 'All enhancement modules are active. Pick a category below to customize.',
+      masterDescOff: 'Master switch is off. All features and tabs are hidden.',
+      tabQuota: 'Quota',
+      tabComposer: 'Composer',
+      tabGeneral: 'General',
       langLabel: 'Language',
       langDesc: 'Choose display language for the quota card and settings panel.',
       langAuto: 'System',
@@ -999,6 +1546,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       updateLabel: 'Updates',
       updateDesc: 'Check GitHub for a newer version. Current version',
       checkUpdate: 'Check for updates',
+      openGithub: 'GitHub',
+      releaseNotesTitle: 'Latest Release Notes',
       autoUpdateLabel: 'Auto check for updates',
       autoUpdateDesc: 'Checks every 6 hours and notifies once per version.',
       updateChecking: 'Checking…',
@@ -1016,17 +1565,22 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       enhanceModelDesc: 'Choose the Antigravity built-in model used to enhance prompts.',
       enhanceModelAuto: 'Auto (Recommended fast model)',
       enhanceAction: 'Enhance prompt',
-      enhanceLoading: 'Enhancing with model…',
+      enhanceReAction: 'Re-enhance edited prompt',
+      enhanceLoading: 'Enhancing… (click to cancel)',
+      enhanceCancelled: 'Enhancement cancelled',
+      enhanceStale: 'Composer edited; skipped overwrite',
       enhanceUndo: 'Restore original',
+      enhanceRestored: 'Restored original prompt',
       enhanceEmpty: 'Type something in the composer first',
-      enhanceDone: 'Enhanced. Click again to restore',
+      enhanceDone: 'Enhanced with context. Click ↺ to restore',
       enhanceFailed: 'Could not update the composer, please retry',
       enhanceModelFailed: 'Model enhancement failed, please retry',
       skillBarLabel: 'Composer skill switches',
       skillBarDesc: 'Show skill toggles under the chat composer to switch rules like PonyTail on or off anytime.',
       skillListLabel: 'Added switches',
       skillListDesc: 'These appear under the composer. Hit Add to scan and pick a skill.',
-      skillAdd: 'Add',
+      skillAdd: '+ Add',
+      skillClosePicker: 'Hide',
       skillRemove: 'Remove',
       skillScanning: 'Scanning…',
       skillPickerEmpty: 'Nothing left to add',
@@ -1195,6 +1749,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       --agx-ind-shadow: var(--agx-fill-shadow);
 
       box-sizing: border-box;
+      flex-shrink: 0;
       width: 100%;
       padding: 8px 10px;
       margin: 0 0 6px 0;
@@ -1252,8 +1807,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${WIDGET_ID}[data-theme="glass"] {
       --agx-surface:
-        radial-gradient(90px 70px at 24% 34%, rgba(99,102,241,.34), rgba(99,102,241,0) 72%),
-        radial-gradient(100px 80px at 78% 62%, rgba(16,185,129,.28), rgba(16,185,129,0) 72%),
+        radial-gradient(82% 118% at 14% 20%, rgba(99,102,241,.34), rgba(99,102,241,0) 74%),
+        radial-gradient(88% 124% at 86% 78%, rgba(16,185,129,.28), rgba(16,185,129,0) 74%),
         linear-gradient(158deg, rgba(255,255,255,.9), rgba(255,255,255,.58));
       --agx-edge: rgba(255,255,255,.94);
       --agx-shadow: 0 16px 32px -18px rgba(38,55,110,.5), 0 2px 6px rgba(38,55,110,.06), inset 0 1px 0 rgba(255,255,255,.95);
@@ -1333,8 +1888,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     /* 极光玻璃 → 半透明深色玻璃 */
     #\${WIDGET_ID}[data-scheme="dark"][data-theme="glass"] {
       --agx-surface:
-        radial-gradient(90px 70px at 24% 34%, rgba(99,102,241,.3), rgba(99,102,241,0) 72%),
-        radial-gradient(100px 80px at 78% 62%, rgba(16,185,129,.24), rgba(16,185,129,0) 72%),
+        radial-gradient(82% 118% at 14% 20%, rgba(99,102,241,.32), rgba(99,102,241,0) 74%),
+        radial-gradient(88% 124% at 86% 78%, rgba(16,185,129,.26), rgba(16,185,129,0) 74%),
         linear-gradient(158deg, rgba(48,53,72,.82), rgba(30,34,48,.68));
       --agx-edge: rgba(255,255,255,.12);
       --agx-shadow: 0 16px 32px -18px rgba(0,0,0,.7), 0 2px 6px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.12);
@@ -1378,14 +1933,18 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     /* 悬停不改底色：卡片常驻左下角，鼠标划过时保持稳定外观 */
     #\${WIDGET_ID}[data-compact="true"] { padding: 6px 4px; text-align: center; }
     #\${WIDGET_ID} .gq-header {
-      display: flex; align-items: center; justify-content: space-between;
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
       margin-bottom: 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.03em;
       color: var(--agx-ink, var(--foreground, inherit)); opacity: 0.72;
     }
-    #\${WIDGET_ID} .gq-header-right { display: flex; align-items: center; gap: 5px; }
+    #\${WIDGET_ID} .gq-brand,
+    #\${WIDGET_ID} .gq-header > span:first-child {
+      white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    }
+    #\${WIDGET_ID} .gq-header-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
     #\${WIDGET_ID} .gq-tabs + .gq-icon-btn { margin-left: 5px; }
     #\${WIDGET_ID} .gq-icon-btn {
-      display: inline-flex; align-items: center; justify-content: center;
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
       width: 22px; height: 22px; padding: 0; border: none; border-radius: 4px;
       background: transparent; color: inherit; cursor: pointer; opacity: 0.75; font-size: 18px; line-height: 1;
     }
@@ -1459,7 +2018,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
     /* ---- Tab 面板样式（新）：分段切换 + 交叉淡入 ---- */
     #\${WIDGET_ID} .gq-tabs {
-      position: relative; margin-left: auto; display: inline-flex; padding: 2px; gap: 0;
+      position: relative; margin-left: auto; display: inline-flex; flex-shrink: 0; padding: 2px; gap: 0;
       border-radius: 9px; background: var(--agx-tabs-bg); box-shadow: var(--agx-tabs-shadow);
     }
     #\${WIDGET_ID} .gq-tabs-ind {
@@ -1471,7 +2030,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${WIDGET_ID} .gq-tab {
       position: relative; z-index: 1; appearance: none; border: 0; cursor: pointer; font: inherit;
-      font-size: 10px; font-weight: 600; padding: 3px 8px; border-radius: 7px;
+      font-size: 10px; font-weight: 600; padding: 3px 8px; border-radius: 7px; white-space: nowrap;
       background: transparent; color: var(--agx-ink-3); transition: color .2s ease;
     }
     #\${WIDGET_ID} .gq-tab.on { color: var(--agx-ink); }
@@ -1524,101 +2083,165 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
 
     #\${SETTINGS_PANEL_ID} {
-      padding: 24px 28px; max-width: 680px; width: 100%; max-height: 100%; overflow-y: auto; box-sizing: border-box;
+      padding: 22px 26px; max-width: 680px; width: 100%; max-height: 100%; overflow-y: auto; box-sizing: border-box;
       color: var(--foreground, inherit); font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
     }
-    #\${SETTINGS_PANEL_ID} .gqs-title { font-size: 18px; font-weight: 600; margin: 0 0 4px 0; }
-    #\${SETTINGS_PANEL_ID} .gqs-sub { font-size: 12.5px; color: var(--muted-foreground, #888); margin: 0 0 18px 0; }
+    /* 顶部 Hero 总开关横幅：启用时带柔和极光微光，停用时图标灰化收拢 */
+    #\${SETTINGS_PANEL_ID} .gqs-hero {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 15px 18px; margin-bottom: 14px; border-radius: 14px;
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+      background: var(--card, rgba(128, 128, 128, 0.04));
+      transition: background 180ms ease, border-color 180ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-hero[data-enabled="true"] {
+      background:
+        radial-gradient(90% 150% at 0% 0%, rgba(37, 99, 235, 0.12), transparent 60%),
+        radial-gradient(80% 150% at 100% 100%, rgba(16, 185, 129, 0.1), transparent 60%),
+        var(--card, rgba(128, 128, 128, 0.04));
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-hero-left { display: flex; align-items: center; gap: 13px; min-width: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-hero-mark {
+      width: 38px; height: 38px; border-radius: 11px; flex: 0 0 auto;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: linear-gradient(135deg, #3b82f6, #6366f1, #14b8a6);
+      color: #ffffff; font-size: 16px; font-weight: 700;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+      transition: filter 180ms ease, opacity 180ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-hero[data-enabled="false"] .gqs-hero-mark {
+      filter: grayscale(1); opacity: 0.45; box-shadow: none;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-hero-title-row { display: flex; align-items: center; gap: 8px; }
+    #\${SETTINGS_PANEL_ID} .gqs-hero-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-ver-badge {
+      display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 500; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(37, 99, 235, 0.12); color: #2563eb;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-hero-sub { font-size: 12px; color: var(--muted-foreground, #888); margin: 2px 0 0; line-height: 1.4; }
+    #\${SETTINGS_PANEL_ID} .gqs-tabs {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
+      padding: 4px; margin-bottom: 14px; border-radius: 12px;
+      background: color-mix(in srgb, var(--foreground, #000) 6%, transparent);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.18));
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-tab {
+      appearance: none; border: 1px solid transparent; border-radius: 8px;
+      padding: 8px 12px; background: transparent; color: var(--muted-foreground, #888);
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      font-family: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-tab:hover { color: var(--foreground, inherit); }
+    #\${SETTINGS_PANEL_ID} .gqs-tab[data-active="true"] {
+      background: var(--background, var(--card, #fff));
+      color: var(--foreground, inherit); font-weight: 600;
+      border-color: var(--border, rgba(128, 128, 128, 0.22));
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-tab:focus-visible { outline: 2px solid rgba(37, 99, 235, 0.5); outline-offset: -1px; }
     #\${SETTINGS_PANEL_ID} .gqs-section {
       border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
-      border-radius: 10px; overflow: hidden; margin-bottom: 14px;
+      border-radius: 14px; overflow: hidden; margin-bottom: 14px;
       background: var(--card, rgba(128, 128, 128, 0.04));
       transition: opacity 150ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-section[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
-    /* label/desc 直接置于 section 下（无 .gqs-row 包裹）时补内边距，避免标题贴边框 */
-    #\${SETTINGS_PANEL_ID} .gqs-section.gqs-section-pad { padding: 14px 16px; }
-    #\${SETTINGS_PANEL_ID} .gqs-section-pad > .gqs-seg { margin-top: 10px; }
+    #\${SETTINGS_PANEL_ID} .gqs-section.gqs-section-pad { padding: 16px; }
     #\${SETTINGS_PANEL_ID} .gqs-row {
       display: flex; align-items: center; justify-content: space-between; gap: 16px;
-      padding: 14px 16px;
+      padding: 15px 16px;
     }
     #\${SETTINGS_PANEL_ID} .gqs-row > :first-child { flex: 1; min-width: 0; }
     #\${SETTINGS_PANEL_ID} .gqs-row + .gqs-row {
       border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
     }
     #\${SETTINGS_PANEL_ID} .gqs-row-sub {
-      padding-left: 28px;
-      background: var(--secondary, rgba(128, 128, 128, 0.04));
+      padding: 13px 16px;
+      background: color-mix(in srgb, var(--foreground, #000) 2.5%, transparent);
     }
     #\${SETTINGS_PANEL_ID} .gqs-row-sub[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
-    /* 第三层：选了「同时显示」后才出现的 Claude 显示方式，再缩进一档以体现层级 */
-    #\${SETTINGS_PANEL_ID} .gqs-row-sub2 { padding-left: 40px; background: var(--secondary-2, rgba(128, 128, 128, 0.08)); }
-    #\${SETTINGS_PANEL_ID} .gqs-label { font-size: 13.5px; font-weight: 500; margin-bottom: 2px; }
-    #\${SETTINGS_PANEL_ID} .gqs-desc { font-size: 12px; color: var(--muted-foreground, #888); line-height: 1.4; }
+    #\${SETTINGS_PANEL_ID} .gqs-row-sub2 { padding-left: 28px; background: color-mix(in srgb, var(--foreground, #000) 4.5%, transparent); }
+    #\${SETTINGS_PANEL_ID} .gqs-grid-2 {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+      padding: 14px 16px; border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+      background: color-mix(in srgb, var(--foreground, #000) 2.5%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-grid-2[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 500; }
+    #\${SETTINGS_PANEL_ID} .gqs-label { font-size: 13.5px; font-weight: 600; margin-bottom: 2px; }
+    #\${SETTINGS_PANEL_ID} .gqs-desc { font-size: 12px; color: var(--muted-foreground, #888); line-height: 1.45; }
     #\${SETTINGS_PANEL_ID} .gqs-switch {
       position: relative; width: 38px; height: 22px; flex-shrink: 0;
       border-radius: 999px; border: none; padding: 0; cursor: pointer;
-      background: var(--secondary, rgba(128, 128, 128, 0.35));
+      background: color-mix(in srgb, var(--foreground, #888) 22%, transparent);
       transition: background-color 150ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-switch[data-checked="true"] { background: #2563eb; }
     #\${SETTINGS_PANEL_ID} .gqs-switch-thumb {
       position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
       border-radius: 50%; background: #ffffff;
-      transition: transform 150ms ease;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+      transition: transform 160ms cubic-bezier(0.34, 1.2, 0.64, 1);
     }
     #\${SETTINGS_PANEL_ID} .gqs-switch[data-checked="true"] .gqs-switch-thumb { transform: translateX(16px); }
-    #\${SETTINGS_PANEL_ID} .gqs-seg { display: flex; flex-wrap: nowrap; flex-shrink: 0; gap: 6px; }
+    #\${SETTINGS_PANEL_ID} .gqs-seg { display: flex; flex-wrap: wrap; align-items: center; flex-shrink: 0; gap: 6px; }
     #\${SETTINGS_PANEL_ID} .gqs-pill {
       display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
       padding: 5px 11px; border-radius: 999px; font-size: 12px; font-family: inherit;
       border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
       background: transparent; color: inherit; cursor: pointer;
-      transition: border-color 120ms ease, background-color 120ms ease;
+      transition: border-color 120ms ease, background-color 120ms ease, opacity 120ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-pill:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
     #\${SETTINGS_PANEL_ID} .gqs-pill[data-active="true"] {
       border-color: #2563eb; background: rgba(37, 99, 235, 0.14); font-weight: 500;
     }
+    #\${SETTINGS_PANEL_ID} .gqs-btn-primary {
+      border-color: #2563eb; background: #2563eb; color: #ffffff; font-weight: 500; border-radius: 10px; padding: 6px 13px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-btn-primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+    #\${SETTINGS_PANEL_ID} .gqs-btn-ghost { border-radius: 10px; padding: 6px 12px; }
     #\${SETTINGS_PANEL_ID} .gqs-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
     #\${SETTINGS_PANEL_ID} .gqs-themes {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
-      margin-top: 10px; width: 100%;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+      margin-top: 12px; width: 100%;
     }
     #\${SETTINGS_PANEL_ID} .gqs-theme {
-      display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
-      padding: 8px; border: 1px solid var(--border, rgba(128,128,128,.22)); border-radius: 9px;
-      background: transparent; color: var(--foreground, inherit); cursor: pointer;
-      font-family: inherit; font-size: 11.5px; text-align: left;
+      display: flex; flex-direction: row; align-items: center; gap: 10px;
+      padding: 8px 10px; border: 1px solid var(--border, rgba(128,128,128,.22)); border-radius: 11px;
+      background: color-mix(in srgb, var(--foreground, #000) 2%, transparent);
+      color: var(--foreground, inherit); cursor: pointer;
+      font-family: inherit; font-size: 12px; text-align: left;
       transition: border-color 120ms ease, background-color 120ms ease;
     }
-    #\${SETTINGS_PANEL_ID} .gqs-theme:hover { border-color: #2563eb; background: var(--accent, rgba(128,128,128,.08)); }
+    #\${SETTINGS_PANEL_ID} .gqs-theme:hover { border-color: rgba(37, 99, 235, 0.55); background: var(--accent, rgba(128,128,128,.08)); }
     #\${SETTINGS_PANEL_ID} .gqs-theme[data-active="true"] {
-      border-color: #2563eb; background: rgba(37, 99, 235, 0.1); font-weight: 600;
-      box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.35);
+      border-color: #2563eb; background: rgba(37, 99, 235, 0.11); font-weight: 600;
+      box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.25);
     }
     #\${SETTINGS_PANEL_ID} .gqs-theme:focus { outline: none; }
     #\${SETTINGS_PANEL_ID} .gqs-theme:focus-visible { outline: 2px solid rgba(37, 99, 235, 0.55); outline-offset: 2px; }
     #\${SETTINGS_PANEL_ID} .gqs-theme-swatch {
-      width: 100%; height: 30px; border-radius: 6px; flex: none;
+      width: 30px; height: 30px; border-radius: 8px; flex: 0 0 auto;
       border: 1px solid rgba(128,128,128,.24);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.6);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.55);
     }
     #\${SETTINGS_PANEL_ID} .gqs-check {
       display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer;
     }
     #\${SETTINGS_PANEL_ID} .gqs-check input { width: 14px; height: 14px; accent-color: #2563eb; cursor: pointer; }
-    #\${SETTINGS_PANEL_ID} .gqs-range-wrap { display: flex; align-items: center; gap: 10px; min-width: 190px; }
-    #\${SETTINGS_PANEL_ID} .gqs-range { flex: 1; accent-color: #2563eb; cursor: pointer; height: 4px; }
+    #\${SETTINGS_PANEL_ID} .gqs-range { width: 100%; accent-color: #2563eb; cursor: pointer; height: 4px; margin: 4px 0; }
     #\${SETTINGS_PANEL_ID} .gqs-range-val {
-      min-width: 36px; text-align: right; font-size: 12px; font-weight: 500;
-      font-variant-numeric: tabular-nums; color: var(--foreground, inherit);
+      font-size: 12px; font-weight: 500; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums; color: var(--muted-foreground, #888);
     }
     #\${SETTINGS_PANEL_ID} .gqs-select {
-      min-width: 210px; max-width: 260px; padding: 6px 10px; border-radius: 8px;
+      min-width: 210px; max-width: 260px; padding: 6px 10px; border-radius: 9px;
       font-size: 12px; font-family: inherit; color: var(--foreground, inherit);
-      background: var(--card, rgba(128, 128, 128, 0.12));
+      background: var(--background, var(--card, rgba(128, 128, 128, 0.12)));
       border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
       cursor: pointer; outline: none;
     }
@@ -1641,20 +2264,33 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${UPDATE_TOAST_ID} .gqt-btn:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
     #\${UPDATE_TOAST_ID} .gqt-primary { border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }
-    #\${ENHANCE_BTN_ID} {
+    #\${ENHANCE_BTN_ID},
+    #\${ENHANCE_UNDO_ID} {
       position: relative; display: inline-flex; align-items: center; justify-content: center;
       width: 26px; height: 26px; padding: 0; margin-right: 2px; flex: 0 0 auto;
       border: 1px solid transparent; border-radius: 999px;
       background: transparent; color: var(--foreground, inherit);
       font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-      font-size: 14px; line-height: 1; cursor: pointer; opacity: 0.7;
-      transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+      font-size: 14px; line-height: 1; cursor: pointer; opacity: 0.72;
+      transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
     }
-    #\${ENHANCE_BTN_ID}:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
-    #\${ENHANCE_BTN_ID}[data-empty="true"] { opacity: 0.55; }
-    #\${ENHANCE_BTN_ID}[data-state="done"] { opacity: 1; background: rgba(37, 99, 235, 0.16); border-color: rgba(37, 99, 235, 0.45); }
-    #\${ENHANCE_BTN_ID}[data-loading="true"] { opacity: 1; pointer-events: none; background: rgba(37, 99, 235, 0.12); border-color: rgba(37, 99, 235, 0.4); }
-    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-icon { animation: agx-enh-pulse 900ms ease-in-out infinite; }
+    #\${ENHANCE_BTN_ID}:hover,
+    #\${ENHANCE_UNDO_ID}:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
+    #\${ENHANCE_BTN_ID}[data-empty="true"] { opacity: 0.5; }
+    #\${ENHANCE_BTN_ID}[data-state="done"] { opacity: 1; color: #2563eb; background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.42); }
+    #\${ENHANCE_BTN_ID}[data-state="modified"] { opacity: 0.92; border-color: rgba(37, 99, 235, 0.25); }
+    #\${ENHANCE_UNDO_ID} { font-size: 13px; color: var(--foreground, inherit); border-color: var(--border, rgba(128, 128, 128, 0.28)); background: color-mix(in srgb, var(--foreground, #000) 6%, transparent); }
+    #\${ENHANCE_UNDO_ID}[data-hidden="true"] { display: none; }
+    #\${ENHANCE_BTN_ID}[data-loading="true"] { opacity: 1; background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.45); }
+    #\${ENHANCE_BTN_ID}[data-loading="true"]:hover { background: rgba(220, 38, 38, 0.12); border-color: rgba(220, 38, 38, 0.45); }
+    #\${ENHANCE_BTN_ID} .agx-enh-spinner {
+      display: none; width: 13px; height: 13px; border-radius: 50%; box-sizing: border-box;
+      border: 2px solid color-mix(in srgb, #2563eb 28%, transparent);
+      border-top-color: #2563eb;
+      animation: agx-enh-spin 720ms linear infinite;
+    }
+    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-icon { display: none; }
+    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-spinner { display: block; }
     /* 输入框下方的 skill 开关条：沿用宿主变量，深浅色自动跟随 */
     #\${SKILL_BAR_ID} {
       display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
@@ -1686,7 +2322,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     #\${SKILL_BAR_ID} .agx-skill-chip[data-on="true"] .agx-skill-dot {
       background: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
     }
-    #\${SKILL_BAR_ID} .agx-skill-chip[data-pending="true"] { opacity: 0.55; pointer-events: none; }
+    #\${SKILL_BAR_ID} .agx-skill-chip[data-pending="true"] { pointer-events: none; }
     #\${SKILL_BAR_ID} .agx-skill-note { font-size: 11px; opacity: 0.6; }
     #\${SKILL_BAR_ID} .agx-skill-note[data-error="true"] { color: #dc2626; opacity: 0.9; }
     #\${SKILL_BAR_ID} .agx-skill-gear {
@@ -1697,64 +2333,109 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${SKILL_BAR_ID} .agx-skill-gear:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
 
-    /* 设置面板里的 skill 清单 */
-    #\${SETTINGS_PANEL_ID} .gqs-skills { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+    /* 设置面板里的 skill 清单：Bento 独立子卡片 + 原地滑动开关 */
+    #\${SETTINGS_PANEL_ID} .gqs-skills {
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 12px 16px; border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+      background: color-mix(in srgb, var(--foreground, #000) 2%, transparent);
+    }
     #\${SETTINGS_PANEL_ID} .gqs-skills[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
     #\${SETTINGS_PANEL_ID} .gqs-skill-item {
-      display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 13px; border-radius: 11px;
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.18));
+      background: var(--background, var(--card, transparent));
+      transition: border-color 120ms ease, background-color 120ms ease;
     }
-    #\${SETTINGS_PANEL_ID} .gqs-skill-item:hover { background: var(--accent, rgba(128, 128, 128, 0.1)); }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-item:hover { border-color: color-mix(in srgb, var(--foreground, #000) 22%, transparent); }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-dot {
+      width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto;
+      background: rgba(140, 140, 140, 0.45); transition: background-color 150ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-dot[data-on="true"] { background: #2563eb; }
     #\${SETTINGS_PANEL_ID} .gqs-skill-name {
-      flex: 1 1 auto; min-width: 0;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      font-size: 12px;
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12.5px; font-weight: 600;
     }
-    #\${SETTINGS_PANEL_ID} .gqs-skill-kind { flex: 0 0 auto; font-size: 10.5px; opacity: 0.55; }
-    #\${SETTINGS_PANEL_ID} .gqs-skill-state { flex: 0 0 auto; }
-    #\${SETTINGS_PANEL_ID} .gqs-skill-state[disabled] { opacity: 0.5; cursor: default; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-kind {
+      flex: 0 0 auto; font-size: 10.5px; line-height: 1.4; padding: 1px 6px; border-radius: 5px;
+      background: color-mix(in srgb, var(--foreground, #000) 7%, transparent);
+      color: var(--muted-foreground, #888);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-desc {
+      font-size: 11.5px; color: var(--muted-foreground, #888); line-height: 1.35; padding-left: 13px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 8px; }
+    #\${SETTINGS_PANEL_ID} .gqs-switch.gqs-switch-sm { width: 34px; height: 20px; }
+    #\${SETTINGS_PANEL_ID} .gqs-switch.gqs-switch-sm .gqs-switch-thumb { width: 16px; height: 16px; }
+    #\${SETTINGS_PANEL_ID} .gqs-switch.gqs-switch-sm[data-checked="true"] .gqs-switch-thumb { transform: translateX(14px); }
+    #\${SETTINGS_PANEL_ID} .gqs-switch[data-pending="true"] { pointer-events: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-scanning { font-size: 11.5px; color: var(--muted-foreground, #888); }
     /* 移除按钮：默认很淡，悬停才变红，避免一列红色叉号 */
     #\${SETTINGS_PANEL_ID} .gqs-skill-remove {
       flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
-      width: 20px; height: 20px; padding: 0; border-radius: 999px;
+      width: 22px; height: 22px; padding: 0; border-radius: 999px;
       border: 1px solid transparent; background: transparent; color: inherit;
-      font-size: 13px; line-height: 1; cursor: pointer; opacity: 0.4;
+      font-size: 14px; line-height: 1; cursor: pointer; opacity: 0.4;
+      transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
     }
     #\${SETTINGS_PANEL_ID} .gqs-skill-remove:hover {
       opacity: 1; color: #ef4444; background: rgba(220, 38, 38, 0.14);
     }
+    #\${SETTINGS_PANEL_ID} .gqs-skill-error[hidden] { display: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-notes { width: 100%; }
+    #\${SETTINGS_PANEL_ID} .gqs-notes-head {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+      font-size: 12px; font-weight: 600; margin-bottom: 8px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-notes-date { font-size: 11px; font-weight: 400; color: var(--muted-foreground, #888); }
+    #\${SETTINGS_PANEL_ID} .gqs-notes-list {
+      margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
+      font-size: 12px; line-height: 1.45; color: var(--muted-foreground, #888);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-notes-list li {
+      position: relative; padding-left: 14px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-notes-list li::before {
+      content: ''; position: absolute; left: 0; top: 7px; width: 5px; height: 5px;
+      border-radius: 50%; background: #2563eb;
+    }
     /* 添加候选面板：点「添加」才出现，避免把机器上所有 skill 直接铺在设置里 */
     #\${SETTINGS_PANEL_ID} .gqs-skill-picker {
-      display: flex; flex-direction: column; gap: 2px;
-      margin: 6px 8px 2px; padding: 5px; max-height: 208px; overflow-y: auto;
-      border-radius: 9px;
+      display: flex; flex-direction: column; gap: 3px;
+      margin: 0 16px 12px; padding: 6px; max-height: 208px; overflow-y: auto;
+      border-radius: 10px;
       border: 1px solid color-mix(in srgb, var(--foreground, #000) 14%, transparent);
-      background: color-mix(in srgb, var(--foreground, #000) 4%, transparent);
+      background: var(--background, color-mix(in srgb, var(--foreground, #000) 4%, transparent));
     }
     #\${SETTINGS_PANEL_ID} .gqs-skill-picker[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
     #\${SETTINGS_PANEL_ID} .gqs-skill-picker .gqs-desc { padding: 4px 6px; }
     #\${SETTINGS_PANEL_ID} .gqs-skill-pick {
       display: flex; align-items: center; gap: 8px; width: 100%;
-      padding: 5px 7px; border: 0; border-radius: 7px; background: transparent;
+      padding: 6px 8px; border: 0; border-radius: 7px; background: transparent;
       color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer;
     }
     #\${SETTINGS_PANEL_ID} .gqs-skill-pick:hover {
       background: color-mix(in srgb, var(--foreground, #000) 10%, transparent);
     }
     #\${SETTINGS_PANEL_ID} .gqs-skill-pick .gqs-skill-kind { margin-left: auto; }
-    #\${SETTINGS_PANEL_ID} .gqs-skill-state[data-on="true"] {
-      border-color: rgba(37, 99, 235, 0.45); background: rgba(37, 99, 235, 0.12);
-    }
-    @keyframes agx-enh-pulse {
-      0%, 100% { opacity: 0.45; transform: scale(0.9); }
-      50% { opacity: 1; transform: scale(1.12); }
+    @keyframes agx-enh-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
     }
     #\${ENHANCE_BTN_ID}[data-hidden="true"] { display: none; }
-    #\${ENHANCE_BTN_ID}[data-mode="floating"] {
+    #\${ENHANCE_BTN_ID}[data-mode="floating"],
+    #\${ENHANCE_UNDO_ID}[data-mode="floating"] {
       position: fixed; left: 0; top: 0; z-index: 2147483000;
       background: var(--card, rgba(128, 128, 128, 0.10)); border-color: var(--border, rgba(128, 128, 128, 0.28));
     }
-    #\${ENHANCE_BTN_ID} .agx-enh-icon { display: block; font-size: 14px; line-height: 1; }
-    #\${ENHANCE_BTN_ID} .agx-enh-tip {
+    #\${ENHANCE_BTN_ID} .agx-enh-icon,
+    #\${ENHANCE_UNDO_ID} .agx-enh-icon { display: block; font-size: 14px; line-height: 1; }
+    #\${ENHANCE_BTN_ID} .agx-enh-tip,
+    #\${ENHANCE_UNDO_ID} .agx-enh-tip {
       position: absolute; right: calc(100% + 8px); top: 50%; z-index: 2147483001;
       padding: 4px 8px; border-radius: 6px; white-space: nowrap; pointer-events: none;
       font-size: 11px; font-weight: 400; line-height: 1.3;
@@ -1765,7 +2446,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       transition: opacity 120ms ease, transform 120ms ease;
     }
     #\${ENHANCE_BTN_ID}:hover .agx-enh-tip,
-    #\${ENHANCE_BTN_ID}[data-tip="true"] .agx-enh-tip { opacity: 1; transform: translateY(-50%) translateX(0); }
+    #\${ENHANCE_BTN_ID}[data-tip="true"] .agx-enh-tip,
+    #\${ENHANCE_UNDO_ID}:hover .agx-enh-tip { opacity: 1; transform: translateY(-50%) translateX(0); }
   \`;
   document.head.appendChild(style);
 
@@ -1818,9 +2500,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     models: Array.isArray(window.__antigravityXState?.models) ? window.__antigravityXState.models : [],
     settings: loadSettings(),
     activeTab: 'gemini', // Tab 样式下当前选中的标签，内存态，不持久化
+    settingsTab: 'quota', // 设置面板当前子页：'quota' | 'composer' | 'general'
     lastRenderKey: '',
     update: null,
     updateStatus: null,
+    releaseNote: INITIAL_RELEASE_NOTE,
     // skill 开关：units 由宿主扫描后推回来，客户端只缓存展示与乐观状态
     skills: { units: [], loading: false, error: '', pickerOpen: false }
   };
@@ -1829,7 +2513,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   window.__antigravityXModels = (models) => {
     if (!Array.isArray(models)) return;
     state.models = models;
-    if (settingsActive) {
+    if (settingsActive && state.settings.masterEnabled && state.settingsTab === 'composer') {
       const activeSelect = document.querySelector('#' + SETTINGS_PANEL_ID + ' [data-setting-select="enhanceModel"]');
       if (!activeSelect || document.activeElement !== activeSelect) renderSettingsPanel();
     }
@@ -1942,6 +2626,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   window.__antigravityXUpdateInfo = (info) => {
     if (!info || typeof info !== 'object') return;
+    if (info.releaseNote && (!state.releaseNote || cmpVersion(info.releaseNote.version, state.releaseNote.version) >= 0)) {
+      state.releaseNote = info.releaseNote;
+    }
     if (info.error) {
       state.manualUpdateCheck = false;
       state.updateStatus = { key: 'updateFailed' };
@@ -2321,45 +3008,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return unit.kinds.map(k => t(k === 'plugin' ? 'skillKindPlugin' : 'skillKindSkill')).join(' + ');
   }
 
-  function renderSettingsPanel() {
+  function renderSettingsPanel(resetScroll = false) {
     const panel = document.getElementById(SETTINGS_PANEL_ID);
     if (!panel) return;
+    const prevScroll = resetScroll ? 0 : panel.scrollTop;
     // 面板一打开就补一次扫描：宿主刚启动时客户端可能还没拿到 skill 清单
     if (!state.skills.units.length) requestSkills(false);
     const cfg = state.settings;
-    const subDisabled = !cfg.masterEnabled;
-    const quotaSubDisabled = subDisabled || !cfg.showQuota;
-    const beamSubDisabled = subDisabled || !cfg.beamEnabled;
+    const quotaSubDisabled = !cfg.showQuota;
+    const beamSubDisabled = !cfg.beamEnabled;
+    const activeTab = ['quota', 'composer', 'general'].includes(state.settingsTab) ? state.settingsTab : 'quota';
 
-    panel.innerHTML = \`
-      <h2 class="gqs-title">\${t('settingsTitle')}</h2>
-      <p class="gqs-sub">\${t('settingsSubtitle')}</p>
-
+    const quotaTabHtml = \`
       <div class="gqs-section">
-        <div class="gqs-row">
-          <div>
-            <div class="gqs-label">\${t('masterLabel')}</div>
-            <div class="gqs-desc">\${t('masterDesc')}</div>
-          </div>
-          \${renderSwitch('masterEnabled', cfg.masterEnabled)}
-        </div>
-      </div>
-
-      <div class="gqs-section" data-disabled="\${subDisabled}">
-        <div class="gqs-row">
-          <div>
-            <div class="gqs-label">\${t('langLabel')}</div>
-            <div class="gqs-desc">\${t('langDesc')}</div>
-          </div>
-          <div class="gqs-seg">
-            <button type="button" class="gqs-pill" data-lang="auto" data-active="\${cfg.language === 'auto'}">\${t('langAuto')}</button>
-            <button type="button" class="gqs-pill" data-lang="zh" data-active="\${cfg.language === 'zh'}">\${t('langZh')}</button>
-            <button type="button" class="gqs-pill" data-lang="en" data-active="\${cfg.language === 'en'}">\${t('langEn')}</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="gqs-section" data-disabled="\${subDisabled}">
         <div class="gqs-row">
           <div>
             <div class="gqs-label">\${t('quotaLabel')}</div>
@@ -2401,7 +3062,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         \` : ''}
       </div>
 
-      <div class="gqs-section gqs-section-pad" data-disabled="\${subDisabled}">
+      <div class="gqs-section gqs-section-pad" data-disabled="\${quotaSubDisabled}">
         <div class="gqs-label">\${t('cardThemeLabel')}</div>
         <div class="gqs-desc">\${t('cardThemeDesc')}</div>
         <div class="gqs-themes">
@@ -2413,8 +3074,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           \`).join('')}
         </div>
       </div>
+    \`;
 
-      <div class="gqs-section" data-disabled="\${subDisabled}">
+    const composerTabHtml = \`
+      <div class="gqs-section">
         <div class="gqs-row">
           <div>
             <div class="gqs-label">\${t('beamLabel')}</div>
@@ -2422,33 +3085,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           </div>
           \${renderSwitch('beamEnabled', cfg.beamEnabled)}
         </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${beamSubDisabled}">
-          <div>
-            <div class="gqs-label">\${t('beamSpeedLabel')}</div>
-            <div class="gqs-desc">\${t('beamSpeedDesc')}</div>
+        <div class="gqs-grid-2" data-disabled="\${beamSubDisabled}">
+          <div class="gqs-field">
+            <div class="gqs-field-head"><span>\${t('paletteLabel')}</span></div>
+            <div class="gqs-seg">
+              \${PALETTES.map(p => \`
+                <button type="button" class="gqs-pill" data-palette="\${p.id}" data-active="\${cfg.beamPalette === p.id}">
+                  <span class="gqs-dot" style="background:conic-gradient(\${p.colors.join(',')})"></span>
+                  <span>\${t(p.labelKey)}</span>
+                </button>
+              \`).join('')}
+            </div>
           </div>
-          <div class="gqs-range-wrap">
+          <div class="gqs-field">
+            <div class="gqs-field-head">
+              <span>\${t('beamSpeedLabel')}</span>
+              <span class="gqs-range-val">\${cfg.beamSpeed.toFixed(1)}x</span>
+            </div>
             <input type="range" class="gqs-range" data-setting-range="beamSpeed" min="0.3" max="2.5" step="0.1" value="\${cfg.beamSpeed}" />
-            <span class="gqs-range-val">\${cfg.beamSpeed.toFixed(1)}x</span>
-          </div>
-        </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${beamSubDisabled}">
-          <div>
-            <div class="gqs-label">\${t('paletteLabel')}</div>
-            <div class="gqs-desc">\${t('paletteDesc')}</div>
-          </div>
-          <div class="gqs-seg">
-            \${PALETTES.map(p => \`
-              <button type="button" class="gqs-pill" data-palette="\${p.id}" data-active="\${cfg.beamPalette === p.id}">
-                <span class="gqs-dot" style="background:conic-gradient(\${p.colors.join(',')})"></span>
-                <span>\${t(p.labelKey)}</span>
-              </button>
-            \`).join('')}
           </div>
         </div>
       </div>
 
-      <div class="gqs-section" data-disabled="\${subDisabled}">
+      <div class="gqs-section">
         <div class="gqs-row">
           <div>
             <div class="gqs-label">\${t('enhanceLabel')}</div>
@@ -2456,7 +3115,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           </div>
           \${renderSwitch('enhancePrompt', cfg.enhancePrompt)}
         </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${subDisabled || !cfg.enhancePrompt}">
+        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.enhancePrompt}">
           <div>
             <div class="gqs-label">\${t('enhanceModelLabel')}</div>
             <div class="gqs-desc">\${t('enhanceModelDesc')}</div>
@@ -2469,23 +3128,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         </div>
       </div>
 
-      <div class="gqs-section" data-disabled="\${subDisabled}">
+      <div class="gqs-section">
         <div class="gqs-row">
           <div>
             <div class="gqs-label">\${t('skillBarLabel')}</div>
             <div class="gqs-desc">\${t('skillBarDesc')}</div>
           </div>
-          \${renderSwitch('skillBarEnabled', cfg.skillBarEnabled)}
-        </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
-          <div>
-            <div class="gqs-label">\${t('skillListLabel')}</div>
-            <div class="gqs-desc">\${t('skillListDesc')}</div>
+          <div class="gqs-seg">
+            \${cfg.skillBarEnabled ? \`<button type="button" class="gqs-pill" data-skill-add>\${state.skills.loading && state.skills.pickerOpen ? t('skillScanning') : (state.skills.pickerOpen ? t('skillClosePicker') : t('skillAdd'))}</button>\` : ''}
+            \${renderSwitch('skillBarEnabled', cfg.skillBarEnabled)}
           </div>
-          <button type="button" class="gqs-pill" data-skill-add>\${state.skills.loading && state.skills.pickerOpen ? t('skillScanning') : t('skillAdd')}</button>
         </div>
-        \${state.skills.pickerOpen ? \`
-          <div class="gqs-skill-picker" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
+        \${state.skills.pickerOpen && cfg.skillBarEnabled ? \`
+          <div class="gqs-skill-picker">
             \${skillPickerItems().length ? skillPickerItems().map(u => \`
               <button type="button" class="gqs-skill-pick" data-skill-pick="\${escapeHtml(u.id)}">
                 <span>\${escapeHtml(u.id)}</span>
@@ -2494,37 +3149,128 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             \`).join('') : \`<div class="gqs-desc">\${state.skills.loading ? t('skillScanning') : t('skillPickerEmpty')}</div>\`}
           </div>
         \` : ''}
-        <div class="gqs-skills" data-disabled="\${subDisabled || !cfg.skillBarEnabled}">
+        <div class="gqs-skills" data-disabled="\${!cfg.skillBarEnabled}">
           \${addedSkillUnits().length ? addedSkillUnits().map(u => \`
-            <div class="gqs-skill-item">
-              <span class="gqs-skill-name">\${escapeHtml(u.id)}</span>
-              <span class="gqs-skill-kind">\${kindLabel(u)}</span>
-              <button type="button" class="gqs-pill gqs-skill-state" data-skill-toggle="\${escapeHtml(u.id)}" data-on="\${u.enabled ? 'true' : 'false'}" \${u.enabled === null ? 'disabled' : ''}>\${u.pending ? t('skillPending') : (u.enabled === null ? t('skillScanning') : (u.enabled ? t('skillOn') : t('skillOff')))}</button>
-              <button type="button" class="gqs-skill-remove" data-skill-remove="\${escapeHtml(u.id)}" title="\${escapeHtml(t('skillRemove'))}" aria-label="\${escapeHtml(t('skillRemove'))}">×</button>
+            <div class="gqs-skill-item" data-skill-row="\${escapeHtml(u.id)}">
+              <div class="gqs-skill-info">
+                <div class="gqs-skill-head">
+                  <span class="gqs-skill-dot" data-on="\${u.enabled ? 'true' : 'false'}"></span>
+                  <span class="gqs-skill-name">\${escapeHtml(u.id)}</span>
+                  \${kindLabel(u) ? \`<span class="gqs-skill-kind">\${escapeHtml(kindLabel(u))}</span>\` : ''}
+                </div>
+                \${u.description ? \`<div class="gqs-skill-desc" title="\${escapeHtml(u.description)}">\${escapeHtml(u.description)}</div>\` : ''}
+              </div>
+              <div class="gqs-skill-actions">
+                \${u.enabled === null
+                  ? \`<span class="gqs-skill-scanning">\${t('skillScanning')}</span>\`
+                  : \`<button type="button" class="gqs-switch gqs-switch-sm" data-skill-toggle="\${escapeHtml(u.id)}" data-checked="\${u.enabled ? 'true' : 'false'}" data-pending="\${u.pending ? 'true' : 'false'}" aria-checked="\${u.enabled ? 'true' : 'false'}" aria-label="\${escapeHtml(u.id)}"><span class="gqs-switch-thumb"></span></button>\`}
+                <button type="button" class="gqs-skill-remove" data-skill-remove="\${escapeHtml(u.id)}" title="\${escapeHtml(t('skillRemove'))}" aria-label="\${escapeHtml(t('skillRemove'))}">×</button>
+              </div>
             </div>
-          \`).join('') : \`<div class="gqs-row gqs-row-sub"><div class="gqs-desc">\${t('skillEmpty')}</div></div>\`}
+          \`).join('') : \`<div class="gqs-desc">\${t('skillEmpty')}</div>\`}
         </div>
         <div class="gqs-row gqs-row-sub"><div class="gqs-desc">\${t('skillHint')}</div></div>
+        <div class="gqs-row gqs-row-sub gqs-skill-error" data-skill-error\${state.skills.error ? '' : ' hidden'}><div class="gqs-desc" style="color:#dc2626">\${escapeHtml(state.skills.error || '')}</div></div>
       </div>
+    \`;
 
-      <div class="gqs-section" data-disabled="\${subDisabled}">
+    const noteObj = state.releaseNote;
+    const noteLang = resolveLang(cfg.language);
+    const noteItems = noteObj
+      ? (noteObj.notes?.[noteLang]?.length ? noteObj.notes[noteLang] : (noteObj.notes?.zh || noteObj.notes?.en || []))
+      : [];
+
+    const generalTabHtml = \`
+      <div class="gqs-section">
         <div class="gqs-row">
           <div>
-            <div class="gqs-label">\${t('updateLabel')}</div>
-            <div class="gqs-desc">\${t('updateDesc')} v\${VERSION}</div>
+            <div class="gqs-label">\${t('langLabel')}</div>
+            <div class="gqs-desc">\${t('langDesc')}</div>
           </div>
-          <button type="button" class="gqs-pill" data-update-check>\${t('checkUpdate')}</button>
+          <div class="gqs-seg">
+            <button type="button" class="gqs-pill" data-lang="auto" data-active="\${cfg.language === 'auto'}">\${t('langAuto')}</button>
+            <button type="button" class="gqs-pill" data-lang="zh" data-active="\${cfg.language === 'zh'}">\${t('langZh')}</button>
+            <button type="button" class="gqs-pill" data-lang="en" data-active="\${cfg.language === 'en'}">\${t('langEn')}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="gqs-section">
+        <div class="gqs-row">
+          <div>
+            <div class="gqs-hero-title-row">
+              <div class="gqs-label" style="margin:0">\${t('updateLabel')}</div>
+              <span class="gqs-ver-badge">v\${VERSION}</span>
+            </div>
+            <div class="gqs-desc" style="margin-top:4px" data-update-status>\${updateStatusText() || (t('updateDesc') + ' v' + VERSION)}</div>
+          </div>
+          <div class="gqs-seg">
+            <button type="button" class="gqs-pill gqs-btn-ghost" data-open-repo title="\${REPO_HOME_URL}">\${t('openGithub')} ↗</button>
+            <button type="button" class="gqs-pill gqs-btn-primary" data-update-check>\${t('checkUpdate')}</button>
+          </div>
         </div>
         <div class="gqs-row gqs-row-sub">
           <div>
-            <div class="gqs-label">\${t('autoUpdateLabel')}</div>
+            <div class="gqs-label" style="font-size:12.5px;font-weight:500">\${t('autoUpdateLabel')}</div>
             <div class="gqs-desc">\${t('autoUpdateDesc')}</div>
           </div>
           \${renderSwitch('autoCheckUpdate', cfg.autoCheckUpdate)}
         </div>
-        \${updateStatusText() ? '<div class="gqs-row gqs-row-sub"><div class="gqs-desc" data-update-status>' + updateStatusText() + '</div></div>' : ''}
+        \${noteItems.length ? \`
+          <div class="gqs-row gqs-row-sub">
+            <div class="gqs-notes">
+              <div class="gqs-notes-head">
+                <span>\${t('releaseNotesTitle')} · v\${escapeHtml(noteObj.version)}</span>
+                \${noteObj.date ? \`<span class="gqs-notes-date">\${escapeHtml(noteObj.date)}</span>\` : ''}
+              </div>
+              <ul class="gqs-notes-list">
+                \${noteItems.map(line => \`<li>\${escapeHtml(line)}</li>\`).join('')}
+              </ul>
+            </div>
+          </div>
+        \` : ''}
       </div>
     \`;
+
+    const activeBodyHtml = activeTab === 'composer'
+      ? composerTabHtml
+      : (activeTab === 'general' ? generalTabHtml : quotaTabHtml);
+
+    panel.innerHTML = \`
+      <div class="gqs-hero" data-enabled="\${cfg.masterEnabled ? 'true' : 'false'}">
+        <div class="gqs-hero-left">
+          <div class="gqs-hero-mark" aria-hidden="true">✦</div>
+          <div style="min-width:0">
+            <div class="gqs-hero-title-row">
+              <h2 class="gqs-hero-title">AntigravityX</h2>
+              <span class="gqs-ver-badge">v\${VERSION}</span>
+            </div>
+            <p class="gqs-hero-sub">\${cfg.masterEnabled ? t('masterDesc') : t('masterDescOff')}</p>
+          </div>
+        </div>
+        \${renderSwitch('masterEnabled', cfg.masterEnabled)}
+      </div>
+
+      \${cfg.masterEnabled ? \`
+        <div class="gqs-tabs" role="tablist">
+          <button type="button" class="gqs-tab" role="tab" data-settings-tab="quota" data-active="\${activeTab === 'quota'}" aria-selected="\${activeTab === 'quota'}"><span>◫</span><span>\${t('tabQuota')}</span></button>
+          <button type="button" class="gqs-tab" role="tab" data-settings-tab="composer" data-active="\${activeTab === 'composer'}" aria-selected="\${activeTab === 'composer'}"><span>✨</span><span>\${t('tabComposer')}</span></button>
+          <button type="button" class="gqs-tab" role="tab" data-settings-tab="general" data-active="\${activeTab === 'general'}" aria-selected="\${activeTab === 'general'}"><span>⚙</span><span>\${t('tabGeneral')}</span></button>
+        </div>
+        <div class="gqs-tab-panel" role="tabpanel">\${activeBodyHtml}</div>
+      \` : ''}
+    \`;
+    panel.scrollTop = prevScroll;
+
+    panel.querySelectorAll('[data-settings-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const nextTab = btn.getAttribute('data-settings-tab');
+        if (!nextTab || nextTab === state.settingsTab) return;
+        state.settingsTab = nextTab;
+        state.skills.pickerOpen = false;
+        renderSettingsPanel(true);
+      });
+    });
 
     panel.querySelectorAll('[data-setting]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2566,12 +3312,20 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     panel.querySelectorAll('[data-update-check]').forEach(btn => {
       btn.addEventListener('click', () => requestUpdateCheck('check', true));
     });
+    panel.querySelectorAll('[data-open-repo]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (typeof window.__antigravityXOpenUrl === 'function') {
+          try { window.__antigravityXOpenUrl(REPO_HOME_URL); return; } catch {}
+        }
+        window.open(REPO_HOME_URL, '_blank', 'noopener,noreferrer');
+      });
+    });
     panel.querySelectorAll('[data-setting-range]').forEach(input => {
       input.addEventListener('input', () => {
         const val = Math.max(0.3, Math.min(2.5, Math.round(Number(input.value) * 10) / 10));
         state.settings = { ...state.settings, beamSpeed: val };
         persistSettings();
-        const label = input.parentElement?.querySelector('.gqs-range-val');
+        const label = input.closest('.gqs-field')?.querySelector('.gqs-range-val') || input.parentElement?.querySelector('.gqs-range-val');
         if (label) label.textContent = val.toFixed(1) + 'x';
       });
     });
@@ -2907,11 +3661,35 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
-  // --- 提示词增强：调用 Antigravity 内置模型进行改写，并支持一键还原原文 ---
-  const ENHANCE_MEMORY = { original: '', enhanced: '' };
+  // --- 提示词增强：结合项目与会话上下文改写，支持优化中取消、修改后独立还原原文 ---
+  const ENHANCE_MEMORY = { original: '', enhanced: '', path: '' };
   let enhanceFlashTimer = null;
   let pendingModelEnhance = null;
   let enhanceSeq = 0;
+  let lastEnhancePath = '';
+
+  function normalizeForCompare(str) {
+    return String(str || '').replace(/\\s+/g, '');
+  }
+
+  function clearEnhanceMemory() {
+    ENHANCE_MEMORY.original = '';
+    ENHANCE_MEMORY.enhanced = '';
+    ENHANCE_MEMORY.path = '';
+  }
+
+  function getSessionContextIds() {
+    try {
+      const u = new URL(location.href);
+      const m = u.pathname.match(/^\\/c\\/([a-zA-Z0-9_-]+)/);
+      return { conversationId: m ? m[1] : '', projectId: u.searchParams.get('project') || '' };
+    } catch {
+      return { conversationId: '', projectId: '' };
+    }
+  }
+
+  // 供 sidecar 在写入输入框前二次确认本次优化未被用户取消
+  window.__antigravityXIsEnhanceActive = (requestId) => Boolean(pendingModelEnhance && pendingModelEnhance.requestId === requestId);
 
   function findComposerEditor() {
     const box = document.querySelector('[data-testid="agent-input-box"]');
@@ -2960,7 +3738,59 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   function enhanceDefaultLabel(btn) {
     if (btn?.dataset.loading === 'true') return t('enhanceLoading');
-    return btn?.dataset.state === 'done' ? t('enhanceUndo') : t('enhanceAction');
+    if (btn?.dataset.state === 'done') return t('enhanceUndo');
+    if (btn?.dataset.state === 'modified') return t('enhanceReAction');
+    return t('enhanceAction');
+  }
+
+  function computeEnhanceState(currentText) {
+    const normCur = normalizeForCompare(currentText);
+    if (!normCur) return 'idle';
+    if (!ENHANCE_MEMORY.enhanced || !ENHANCE_MEMORY.original) return 'idle';
+    if (normCur === normalizeForCompare(ENHANCE_MEMORY.enhanced)) return 'done';
+    if (normCur === normalizeForCompare(ENHANCE_MEMORY.original)) return 'idle';
+    return 'modified';
+  }
+
+  function refreshEnhanceState(btn) {
+    if (!btn) return;
+    const curPath = location.pathname;
+    if (lastEnhancePath && lastEnhancePath !== curPath) {
+      if (pendingModelEnhance) {
+        clearTimeout(pendingModelEnhance.timer);
+        pendingModelEnhance = null;
+        btn.dataset.loading = 'false';
+      }
+      clearEnhanceMemory();
+    }
+    lastEnhancePath = curPath;
+
+    const current = getComposerText(findComposerEditor());
+    const trimmed = current.trim();
+    btn.dataset.empty = trimmed ? 'false' : 'true';
+
+    // 输入框清空（含发送后）或用户手动改回原文时，自动清理历史还原记忆
+    if (!trimmed && ENHANCE_MEMORY.enhanced && !pendingEnhance) {
+      clearEnhanceMemory();
+    }
+    const nextState = computeEnhanceState(current);
+    if (nextState === 'idle' && trimmed && ENHANCE_MEMORY.original && normalizeForCompare(current) === normalizeForCompare(ENHANCE_MEMORY.original) && !pendingEnhance) {
+      clearEnhanceMemory();
+    }
+    btn.dataset.state = nextState;
+
+    const icon = btn.querySelector('.agx-enh-icon');
+    if (icon) icon.textContent = nextState === 'done' ? '↺' : '✨';
+
+    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    if (undoBtn) {
+      const showUndo = nextState === 'modified' && btn.dataset.loading !== 'true' && btn.dataset.hidden !== 'true';
+      undoBtn.dataset.hidden = showUndo ? 'false' : 'true';
+      setEnhanceTip(undoBtn, t('enhanceUndo'));
+    }
+    if (!enhanceFlashTimer && btn.dataset.loading !== 'true') {
+      setEnhanceTip(btn, enhanceDefaultLabel(btn));
+    }
   }
 
   function flashEnhance(btn, message) {
@@ -2978,6 +3808,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   function setEnhanceLoading(btn, loading) {
     if (!btn) return;
     btn.dataset.loading = loading ? 'true' : 'false';
+    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    if (undoBtn && loading) undoBtn.dataset.hidden = 'true';
     if (loading) {
       if (enhanceFlashTimer) {
         clearTimeout(enhanceFlashTimer);
@@ -2985,10 +3817,21 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       }
       setEnhanceTip(btn, t('enhanceLoading'));
       btn.dataset.tip = 'true';
-    } else if (!enhanceFlashTimer) {
-      btn.dataset.tip = 'false';
-      setEnhanceTip(btn, enhanceDefaultLabel(btn));
+    } else {
+      refreshEnhanceState(btn);
+      if (!enhanceFlashTimer) {
+        btn.dataset.tip = 'false';
+        setEnhanceTip(btn, enhanceDefaultLabel(btn));
+      }
     }
+  }
+
+  function cancelPendingEnhance(btn) {
+    if (!pendingModelEnhance) return;
+    clearTimeout(pendingModelEnhance.timer);
+    pendingModelEnhance = null;
+    setEnhanceLoading(btn, false);
+    flashEnhance(btn, t('enhanceCancelled'));
   }
 
   let pendingEnhance = null;
@@ -3003,15 +3846,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       return;
     }
     if (pending.restore) {
-      ENHANCE_MEMORY.original = '';
-      ENHANCE_MEMORY.enhanced = '';
-      if (pending.btn) pending.btn.dataset.state = 'idle';
-      flashEnhance(pending.btn, t('enhanceUndo'));
+      clearEnhanceMemory();
+      refreshEnhanceState(pending.btn);
+      flashEnhance(pending.btn, t('enhanceRestored'));
       return;
     }
     ENHANCE_MEMORY.original = pending.original;
     ENHANCE_MEMORY.enhanced = pending.text;
-    if (pending.btn) pending.btn.dataset.state = 'done';
+    ENHANCE_MEMORY.path = location.pathname;
+    refreshEnhanceState(pending.btn);
     flashEnhance(pending.btn, t('enhanceDone'));
   };
 
@@ -3020,19 +3863,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     if (!pending || !res || (res.requestId && res.requestId !== pending.requestId)) return;
     clearTimeout(pending.timer);
     pendingModelEnhance = null;
-    setEnhanceLoading(pending.btn, false);
     if (!res.ok) {
-      const msgKey = res.reason === 'composer' ? 'enhanceFailed' : 'enhanceModelFailed';
+      setEnhanceLoading(pending.btn, false);
+      const msgKey = res.reason === 'stale'
+        ? 'enhanceStale'
+        : (res.reason === 'composer' ? 'enhanceFailed' : 'enhanceModelFailed');
       flashEnhance(pending.btn, t(msgKey));
       return;
     }
     ENHANCE_MEMORY.original = res.original || pending.original;
     ENHANCE_MEMORY.enhanced = res.enhanced || '';
-    if (pending.btn) pending.btn.dataset.state = 'done';
+    ENHANCE_MEMORY.path = location.pathname;
+    setEnhanceLoading(pending.btn, false);
     flashEnhance(pending.btn, t('enhanceDone'));
   };
 
   function requestComposerText(text, meta) {
+    if (pendingEnhance) return;
     const host = window.__antigravityXSetComposerText;
     if (typeof host === 'function') {
       const entry = { ...meta, text };
@@ -3057,19 +3904,31 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     window.__antigravityXComposerTextResult(true);
   }
 
+  function restoreOriginalPrompt(btn) {
+    if (pendingModelEnhance || pendingEnhance) return;
+    if (!ENHANCE_MEMORY.original) return;
+    requestComposerText(ENHANCE_MEMORY.original, { btn, restore: true });
+  }
+
   function enhanceComposer(btn) {
-    if (pendingModelEnhance || btn?.dataset.loading === 'true') return;
+    // 优化中再次点击：取消本次请求，避免干等或误覆写
+    if (pendingModelEnhance || btn?.dataset.loading === 'true') {
+      cancelPendingEnhance(btn);
+      return;
+    }
+    if (pendingEnhance) return;
     const editor = findComposerEditor();
     if (!editor) return;
     const current = getComposerText(editor).trim();
     if (!current) {
+      clearEnhanceMemory();
+      refreshEnhanceState(btn);
       flashEnhance(btn, t('enhanceEmpty'));
       return;
     }
-    const restore = Boolean(ENHANCE_MEMORY.enhanced)
-      && getComposerText(editor).replace(/\s+/g, '') === ENHANCE_MEMORY.enhanced.replace(/\s+/g, '');
-    if (restore) {
-      requestComposerText(ENHANCE_MEMORY.original, { btn, restore: true });
+    // 仅当输入框与增强结果完全一致（done 态）时主按钮执行还原；修改后（modified 态）主按钮执行重新增强，还原走独立 ↺ 按钮
+    if (computeEnhanceState(current) === 'done') {
+      restoreOriginalPrompt(btn);
       return;
     }
     const host = window.__antigravityXEnhancePrompt;
@@ -3077,6 +3936,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       flashEnhance(btn, t('enhanceModelFailed'));
       return;
     }
+    const { conversationId, projectId } = getSessionContextIds();
     const requestId = 'enh-' + Date.now() + '-' + (++enhanceSeq);
     const entry = {
       requestId,
@@ -3092,7 +3952,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     pendingModelEnhance = entry;
     setEnhanceLoading(btn, true);
     try {
-      host(JSON.stringify({ requestId, text: current, modelId: state.settings.enhanceModel || 'auto' }));
+      host(JSON.stringify({
+        requestId,
+        text: current,
+        modelId: state.settings.enhanceModel || 'auto',
+        conversationId,
+        projectId
+      }));
     } catch {
       clearTimeout(entry.timer);
       pendingModelEnhance = null;
@@ -3122,25 +3988,49 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const overlayOpen = Boolean(document.querySelector('[role="dialog"]'));
     const visible = !overlayOpen && rect.width > 80 && rect.top > height + 8 && rect.top < window.innerHeight;
     btn.dataset.hidden = visible ? 'false' : 'true';
-    if (!visible) return;
-    btn.style.left = Math.round(Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width - 6))) + 'px';
-    btn.style.top = Math.round(rect.top - height - 6) + 'px';
+    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    if (!visible) {
+      if (undoBtn) undoBtn.dataset.hidden = 'true';
+      return;
+    }
+    const left = Math.round(Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width - 6)));
+    const top = Math.round(rect.top - height - 6);
+    btn.style.left = left + 'px';
+    btn.style.top = top + 'px';
+    if (undoBtn && undoBtn.dataset.hidden !== 'true') {
+      undoBtn.style.left = Math.max(8, left - width - 4) + 'px';
+      undoBtn.style.top = top + 'px';
+    }
   }
 
-  function mountEnhanceButton(btn, container) {
+  function mountEnhanceButton(btn, undoBtn, container) {
     const actions = findComposerActions(container);
     if (actions) {
       btn.dataset.mode = 'inline';
       btn.dataset.hidden = 'false';
       btn.style.left = '';
       btn.style.top = '';
-      if (btn.parentElement !== actions || actions.firstElementChild !== btn) {
+      if (undoBtn) {
+        undoBtn.dataset.mode = 'inline';
+        undoBtn.style.left = '';
+        undoBtn.style.top = '';
+        if (undoBtn.parentElement !== actions || undoBtn.nextElementSibling !== btn) {
+          actions.insertBefore(undoBtn, actions.firstElementChild);
+        }
+        if (btn.parentElement !== actions || btn.previousElementSibling !== undoBtn) {
+          actions.insertBefore(btn, undoBtn.nextElementSibling);
+        }
+      } else if (btn.parentElement !== actions || actions.firstElementChild !== btn) {
         actions.insertBefore(btn, actions.firstElementChild);
       }
       return;
     }
     btn.dataset.mode = 'floating';
     if (btn.parentElement !== document.body) document.body.appendChild(btn);
+    if (undoBtn) {
+      undoBtn.dataset.mode = 'floating';
+      if (undoBtn.parentElement !== document.body) document.body.appendChild(undoBtn);
+    }
     placeFloatingEnhance(btn, container);
   }
 
@@ -3159,8 +4049,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const cfg = state.settings;
     const container = findComposerContainer();
     const existing = document.getElementById(ENHANCE_BTN_ID);
+    const existingUndo = document.getElementById(ENHANCE_UNDO_ID);
     if (!cfg.masterEnabled || !cfg.enhancePrompt || !container) {
       existing?.remove();
+      existingUndo?.remove();
       return;
     }
     let btn = existing;
@@ -3169,7 +4061,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       btn.type = 'button';
       btn.id = ENHANCE_BTN_ID;
       btn.dataset.state = 'idle';
-      btn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">✨</span><span class="agx-enh-tip" role="tooltip"></span>';
+      btn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">✨</span><span class="agx-enh-spinner" aria-hidden="true"></span><span class="agx-enh-tip" role="tooltip"></span>';
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -3178,9 +4070,24 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       setEnhanceTip(btn, t('enhanceAction'));
       document.body.appendChild(btn);
     }
-    if (!enhanceFlashTimer && btn.dataset.loading !== 'true') setEnhanceTip(btn, enhanceDefaultLabel(btn));
-    btn.dataset.empty = getComposerText(findComposerEditor()).trim() ? 'false' : 'true';
-    mountEnhanceButton(btn, container);
+    let undoBtn = existingUndo;
+    if (!undoBtn) {
+      undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.id = ENHANCE_UNDO_ID;
+      undoBtn.dataset.hidden = 'true';
+      undoBtn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">↺</span><span class="agx-enh-tip" role="tooltip"></span>';
+      undoBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreOriginalPrompt(btn);
+      });
+      setEnhanceTip(undoBtn, t('enhanceUndo'));
+      document.body.appendChild(undoBtn);
+    }
+    mountEnhanceButton(btn, undoBtn, container);
+    refreshEnhanceState(btn);
+    if (btn.dataset.mode === 'floating') placeFloatingEnhance(btn, container);
   }
 
   // --- 输入框下方的 skill 开关 ---
@@ -3229,6 +4136,39 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }, isError ? 3600 : 1600);
   }
 
+  // 原地同步设置面板里各 skill 开关状态，避免重写整页 innerHTML 导致闪烁和动画中断
+  function syncSkillSettingsUI(forceFull = false) {
+    if (!settingsActive || !state.settings.masterEnabled || state.settingsTab !== 'composer') return;
+    const panel = document.getElementById(SETTINGS_PANEL_ID);
+    if (!panel) return;
+    if (forceFull) {
+      renderSettingsPanel();
+      return;
+    }
+    const items = addedSkillUnits();
+    for (const u of items) {
+      const btn = panel.querySelector('[data-skill-toggle="' + CSS.escape(u.id) + '"]');
+      // 首次扫描完成（占位变真实开关）或条目缺失时才全量重绘一次
+      if (!btn || u.enabled === null) {
+        renderSettingsPanel();
+        return;
+      }
+      const checked = u.enabled ? 'true' : 'false';
+      if (btn.dataset.checked !== checked) btn.dataset.checked = checked;
+      if (btn.getAttribute('aria-checked') !== checked) btn.setAttribute('aria-checked', checked);
+      btn.dataset.pending = u.pending ? 'true' : 'false';
+      const dot = btn.closest('.gqs-skill-item')?.querySelector('.gqs-skill-dot');
+      if (dot && dot.dataset.on !== checked) dot.dataset.on = checked;
+    }
+    const errRow = panel.querySelector('[data-skill-error]');
+    if (errRow) {
+      const msg = state.skills.error || '';
+      errRow.hidden = !msg;
+      const desc = errRow.querySelector('.gqs-desc');
+      if (desc && desc.textContent !== msg) desc.textContent = msg;
+    }
+  }
+
   function toggleSkill(id) {
     const unit = state.skills.units.find(u => u.id === id);
     if (!unit || unit.pending) return;
@@ -3242,22 +4182,38 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       flashSkillNote(document.getElementById(SKILL_BAR_ID), t('skillFailed'), true);
       return;
     }
-    // 乐观更新：搬目录是毫秒级操作，等回包再变色手感会发黏
-    unit.enabled = !unit.enabled;
+    // 乐观更新：搬目录是毫秒级操作，原地更新开关状态让滑块平滑过渡
+    const prevEnabled = unit.enabled;
+    const reqId = 'skill-' + Date.now() + '-' + (++skillRequestSeq);
+    unit.enabled = !prevEnabled;
     unit.pending = true;
+    unit.pendingReqId = reqId;
+    state.skills.error = '';
     renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
-    if (settingsActive) renderSettingsPanel();
+    syncSkillSettingsUI();
+    setTimeout(() => {
+      const cur = state.skills.units.find(u => u.id === id);
+      if (!cur || !cur.pending || cur.pendingReqId !== reqId) return;
+      cur.pending = false;
+      cur.enabled = prevEnabled;
+      state.skills.error = t('skillFailed');
+      flashSkillNote(document.getElementById(SKILL_BAR_ID), t('skillFailed'), true);
+      renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+      syncSkillSettingsUI();
+    }, 8000);
     try {
       host(JSON.stringify({
         action: 'toggle',
         id,
         enabled: unit.enabled,
-        requestId: 'skill-' + Date.now() + '-' + (++skillRequestSeq)
+        requestId: reqId
       }));
     } catch {
-      unit.enabled = !unit.enabled;
+      unit.enabled = prevEnabled;
       unit.pending = false;
+      state.skills.error = t('skillFailed');
       renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+      syncSkillSettingsUI();
     }
   }
 
@@ -3301,6 +4257,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         }
         if (e.target.closest?.('.agx-skill-gear')) {
           e.preventDefault();
+          state.settingsTab = 'composer';
           openPluginSettings();
         }
       });
@@ -3324,16 +4281,17 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     if (Array.isArray(payload.units)) {
       state.skills.units = payload.units.map(u => ({ ...u, pending: false }));
     }
+    state.skills.error = payload.ok === false ? t('skillFailed') : '';
     const bar = document.getElementById(SKILL_BAR_ID);
     if (bar && payload.ok === false) flashSkillNote(bar, t('skillFailed'), true);
     syncSkillBar();
-    if (settingsActive) renderSettingsPanel();
+    syncSkillSettingsUI(state.skills.pickerOpen);
   };
 
   const onComposerInput = () => {
     const btn = document.getElementById(ENHANCE_BTN_ID);
     if (!btn) return;
-    btn.dataset.empty = getComposerText(findComposerEditor()).trim() ? 'false' : 'true';
+    refreshEnhanceState(btn);
   };
 
   // 悬停态自己算，不依赖浏览器内部的 :hover：
@@ -3359,11 +4317,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     applyHoverFromPointer();
   };
 
+  function findCardMountTarget(settingsBtn) {
+    let child = settingsBtn;
+    let parent = settingsBtn?.parentElement;
+    // 宿主新版在 settings-button 外包了一层横向 flex 容器（flex items-center），
+    // 直接插入会与设置按钮并排并挤压宽度；向上跳过横向 flex 层，挂载到外层竖向容器的对应行之前。
+    for (let i = 0; i < 4 && parent && parent !== document.body; i++) {
+      const cs = getComputedStyle(parent);
+      const isRowOrContents = cs.display === 'contents'
+        || ((cs.display === 'flex' || cs.display === 'inline-flex')
+          && (cs.flexDirection === 'row' || cs.flexDirection === 'row-reverse'));
+      if (!isRowOrContents) return { parent, before: child };
+      child = parent;
+      parent = parent.parentElement;
+    }
+    return settingsBtn?.parentElement ? { parent: settingsBtn.parentElement, before: settingsBtn } : null;
+  }
+
   function ensureMounted() {
     const cfg = state.settings;
     const settingsBtn = document.querySelector('[data-testid="settings-button"]');
-    const parent = settingsBtn?.parentElement;
-    if (parent) {
+    const mountTarget = findCardMountTarget(settingsBtn);
+    if (mountTarget) {
+      const { parent, before } = mountTarget;
       let el = document.getElementById(WIDGET_ID);
       if (!cfg.masterEnabled || !cfg.showQuota) {
         el?.remove();
@@ -3383,10 +4359,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             }
           });
         }
-        if (el.parentElement !== parent || (el.nextElementSibling !== settingsBtn && parent.firstElementChild !== el)) {
-          parent.insertBefore(el, parent.firstElementChild);
+        const moved = el.parentElement !== parent || el.nextElementSibling !== before;
+        if (moved) {
+          parent.insertBefore(el, before);
         }
-        renderWidget(el);
+        renderWidget(el, moved);
         // 重新插入后按最后一次指针位置校正悬停态，避免展开态丢失或卡住
         if (hoverPointer) applyHoverFromPointer();
       }
@@ -3411,6 +4388,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       m.target?.id === WIDGET_ID || m.target?.closest?.('#' + WIDGET_ID) ||
       m.target?.id === SETTINGS_PANEL_ID || m.target?.closest?.('#' + SETTINGS_PANEL_ID) ||
       m.target?.id === ENHANCE_BTN_ID || m.target?.closest?.('#' + ENHANCE_BTN_ID) ||
+      m.target?.id === ENHANCE_UNDO_ID || m.target?.closest?.('#' + ENHANCE_UNDO_ID) ||
       m.target?.id === SKILL_BAR_ID || m.target?.closest?.('#' + SKILL_BAR_ID)
     )) {
       return;
@@ -3476,8 +4454,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     enhanceFlashTimer = null;
     if (beamRaf) cancelAnimationFrame(beamRaf);
     beamRaf = null;
+    if (pendingModelEnhance) {
+      clearTimeout(pendingModelEnhance.timer);
+      pendingModelEnhance = null;
+    }
     document.getElementById(BEAM_CANVAS_ID)?.remove();
     document.getElementById(ENHANCE_BTN_ID)?.remove();
+    document.getElementById(ENHANCE_UNDO_ID)?.remove();
     document.getElementById(SKILL_BAR_ID)?.remove();
     if (skillNoteTimer) clearTimeout(skillNoteTimer);
     skillNoteTimer = null;
@@ -3564,6 +4547,7 @@ class CdpSession {
           await this.send('Runtime.addBinding', { name: '__antigravityXSetComposerText' });
           await this.send('Runtime.addBinding', { name: '__antigravityXEnhancePrompt' });
           await this.send('Runtime.addBinding', { name: '__antigravityXSkills' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXOpenUrl' });
           if (MOUNT_BOOT_VALID) {
             const registered = await this.send('Page.addScriptToEvaluateOnNewDocument', { source: MOUNT_BOOT_SOURCE })
               .catch((err) => {
@@ -3606,6 +4590,8 @@ class CdpSession {
           void handleEnhancePromptRequest(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXSkills') {
           void handleSkillsRequest(this, msg.params?.payload);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXOpenUrl') {
+          openExternalUrl(msg.params?.payload);
         } else if (msg.method === 'Runtime.executionContextsCleared') {
           // 页面重载/导航后上下文被清空：常驻脚本会在新文档上自动挂载，
           // 这里只做一次延迟探测补齐（覆盖宿主没走到 document-start 的极端情况）。
@@ -3910,6 +4896,8 @@ async function handleEnhancePromptRequest(session, payload) {
   const requestId = String(req?.requestId || '').trim();
   const text = String(req?.text || '').trim();
   const modelId = String(req?.modelId || 'auto').trim();
+  const conversationId = String(req?.conversationId || '').trim();
+  const projectId = String(req?.projectId || '').trim();
   if (!requestId || !text) {
     await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
     return;
@@ -3918,15 +4906,22 @@ async function handleEnhancePromptRequest(session, payload) {
     return;
   }
   try {
-    if (!latestModels.length) {
-      latestModels = await fetchAvailableModels().catch(() => []);
-      if (latestModels.length) {
-        for (const s of sessions.values()) void s.pushModels(latestModels);
-      }
+    const [modelsReady, wsInfo] = await Promise.all([
+      latestModels.length ? Promise.resolve(latestModels) : fetchAvailableModels().catch(() => []),
+      resolveSessionWorkspace(conversationId, projectId)
+    ]);
+    if (!latestModels.length && modelsReady.length) {
+      latestModels = modelsReady;
+      for (const s of sessions.values()) void s.pushModels(latestModels);
     }
     const chosen = resolveEnhanceModel(modelId, latestModels);
+    const projectCtx = buildProjectContext(wsInfo.workspaceDir, text);
+    const convCtx = buildConversationContext(conversationId, wsInfo.workspaceDir, wsInfo.title);
+    const fullPrompt = buildEnhanceUserPrompt(text, projectCtx, convCtx);
+    logLine(`enhance: model=${chosen.id}, proj=${projectCtx.length}c, conv=${convCtx.length}c`);
+
     const data = await callLanguageServer('GetModelResponse', {
-      prompt: text,
+      prompt: fullPrompt,
       model: chosen.model,
       systemPrompt: ENHANCE_SYSTEM_PROMPT
     }, 35000);
@@ -3936,6 +4931,26 @@ async function handleEnhancePromptRequest(session, payload) {
       await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
       return;
     }
+
+    // 写入前检查前端是否已被用户取消，或等待期间输入框被手动改动，避免覆盖用户新输入
+    const active = (await session.send('Runtime.evaluate', {
+      expression: `window.__antigravityXIsEnhanceActive?.(${JSON.stringify(requestId)}) ?? true`,
+      returnByValue: true
+    }).catch(() => null))?.result?.value;
+    if (active === false) {
+      logLine(`enhance: cancelled by user (${requestId}), skip write`);
+      return;
+    }
+    const liveComposer = (await session.send('Runtime.evaluate', {
+      expression: COMPOSER_READ_EXPR,
+      returnByValue: true
+    }).catch(() => null))?.result?.value;
+    if (typeof liveComposer === 'string' && normalizeComposerText(liveComposer) !== normalizeComposerText(text)) {
+      logLine(`enhance: composer edited while loading (${requestId}), skip overwrite`);
+      await session.pushEnhanceResult({ ok: false, requestId, reason: 'stale' });
+      return;
+    }
+
     const wrote = await applyComposerText(session, JSON.stringify({ text: enhanced }), { notifyComposerResult: false });
     if (!wrote) {
       await session.pushEnhanceResult({ ok: false, requestId, reason: 'composer' });
@@ -3956,8 +4971,9 @@ async function handleSkillsRequest(session, payload) {
     req = {};
   }
   if (req.action === 'toggle') {
-    // 宿主可能同时跑多个 sidecar 实例，同一个点击只让第一个进程真正搬目录
-    if (!claimScopedRequest('skill-toggle.json', `${req.id}:${req.enabled === true}`, 2000)) return;
+    // 宿主可能同时跑多个 sidecar 实例，用本次点击唯一的 requestId 去重，避免快速连续点击被吞
+    const dedupKey = req.requestId ? `req:${req.requestId}` : `${req.id}:${req.enabled === true}`;
+    if (!claimScopedRequest('skill-toggle.json', dedupKey, 2000)) return;
     const result = setSkillUnitEnabled(req.id, req.enabled === true);
     await session.pushSkills({ ...result, units: result.units || listSkillUnits(), requestId: req.requestId });
     return;
@@ -3981,6 +4997,20 @@ function applySettingsFromClient(payload, source) {
   }
 }
 
+function openExternalUrl(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url.startsWith(REPO_URL)) return;
+  if (!claimScopedRequest('open-url.json', url, 1500)) return;
+  try {
+    const child = process.platform === 'win32'
+      ? spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true })
+      : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
+    child.unref?.();
+  } catch (err) {
+    logLine(`open url failed: ${err?.message || err}`);
+  }
+}
+
 async function handleUpdateRequest(kind, session) {
   try {
     const info = await checkForUpdate();
@@ -3991,6 +5021,7 @@ async function handleUpdateRequest(kind, session) {
     }
     await session.pushUpdateInfo(info);
   } catch (err) {
+    logLine(`update ${kind} failed: ${err?.message || err}`);
     await session.pushUpdateInfo({ error: err?.message || 'Update check failed', current: WIDGET_VERSION });
   }
 }

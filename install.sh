@@ -58,9 +58,9 @@ fi
 
 mkdir -p "${DEST_DIR}/sidecars/quota-bar" "${DATA_DIR}"
 
-# 先拷代码、最后拷 plugin.json：宿主会监听插件目录并重启 sidecar，
+# 先拷代码与数据、最后拷 plugin.json：宿主会监听插件目录并重启 sidecar，
 # 若先写新版本号而后写代码，重启瞬间会读到"新清单 + 旧代码"的组合。
-for rel in sidecars/quota-bar/main.mjs sidecars/quota-bar/sidecar.json plugin.json; do
+for rel in sidecars/quota-bar/main.mjs sidecars/quota-bar/sidecar.json changelog.json plugin.json; do
   cp "${SRC_DIR}/${rel}" "${DEST_DIR}/${rel}"
   if ! cmp -s "${SRC_DIR}/${rel}" "${DEST_DIR}/${rel}"; then
     echo "错误: 拷贝校验失败 ${rel}" >&2

@@ -1,0 +1,28 @@
+{
+  "unreleased": {
+    "zh": [],
+    "en": []
+  },
+  "releases": [
+    {
+      "version": "1.11.0",
+      "date": "2026-12-10",
+      "notes": {
+        "zh": [
+          "重构设置面板为现代 Bento 卡片版式：顶部极光微光总开关横幅（关闭隐藏全部 Tab），下方按「额度卡片 / 输入框 / 通用」分 Tab 组织",
+          "升级「增强提示词」：自动结合当前项目上下文（技术栈、目录、规范与 Git 变更）和会话历史智能改写；支持优化中点击取消、防覆写保护与修改后独立 ↺ 还原原文",
+          "优化 Skill 开关体验：改为独立子卡片与统一滑动开关并原地更新消除闪烁，修复 Windows 目录锁定（EPERM）与连点卡死",
+          "修复 Windows 侧栏卡片与设置按钮并排及标题折行，优化极光玻璃（glass）大范围模糊光晕适配",
+          "检查更新支持环境变量与系统代理（WinINET / scutil），新增 GitHub 仓库入口与最新版本更新说明展示"
+        ],
+        "en": [
+          "Redesigned settings panel with Bento card styling: Aurora hero master header (hides all tabs when off) and Quota / Composer / General tabs",
+          "Upgraded Enhanced Prompt with automatic project context and conversation history; added click-to-cancel, stale-edit overwrite protection, and separate ↺ undo when edited",
+          "Improved Skill switches with status cards, smooth toggles and in-place updates; fixed Windows EPERM directory move and stuck pending state",
+          "Fixed Windows sidebar card placement and header wrapping; enlarged Aurora Glass glow gradients",
+          "Added env and system proxy support for update checks, plus GitHub repository link and latest release notes display"
+        ]
+      }
+    }
+  ]
+}
