@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, readlinkSync, readSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync
@@ -227,8 +227,44 @@ const HOST_SETTING_SEEDS = {
   modelRailEnabled: true,
   skillBarEnabled: true,
   composerSkills: ['ponytail'],
-  contextMenuEnhance: true
+  contextMenuEnhance: true,
+  customOpenApps: []
 };
+
+function inferCustomAppName(appPath) {
+  const normalized = String(appPath || '').trim().replace(/[\\/]+$/, '');
+  const base = normalized.split(/[\\/]/).pop() || normalized;
+  return base.replace(/\.(app|exe|lnk|bat|cmd)$/i, '') || base;
+}
+
+function normalizeCustomOpenApps(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seenPaths = new Set();
+  const seenIds = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    let appPath = String(item.path || '').trim();
+    if (!appPath || appPath.includes('\0')) continue;
+    if (appPath.startsWith('~/')) appPath = join(homedir(), appPath.slice(2));
+    if (appPath.length > 1) appPath = appPath.replace(/[\\/]+$/, '');
+    const dedupKey = process.platform === 'linux' ? appPath : appPath.toLowerCase();
+    if (seenPaths.has(dedupKey)) continue;
+    seenPaths.add(dedupKey);
+    const name = String(item.name || '').trim() || inferCustomAppName(appPath);
+    const target = ['file', 'url', 'all'].includes(item.target) ? item.target : 'file';
+    let id = String(item.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!id || seenIds.has(id)) {
+      let h = 5381;
+      for (let i = 0; i < dedupKey.length; i += 1) h = ((h * 33) ^ dedupKey.charCodeAt(i)) >>> 0;
+      id = `capp-${h}`;
+      while (seenIds.has(id)) id += 'x';
+    }
+    seenIds.add(id);
+    out.push({ id, name, path: appPath, target });
+  }
+  return out;
+}
 
 function seedSettingsDefaults() {
   const current = readHostSettings() || {};
@@ -1559,16 +1595,6 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       skillFailed: '切换失败，请重试',
       ctxMenuLabel: '右键扩展增强',
       ctxMenuDesc: '右键点击对话里的文件或网页链接时，弹出增强菜单选择用本机开发软件、浏览器或访达打开；按住 Shift 右键可打开原菜单。',
-      ctxMenuAppsEmpty: '暂未发现匹配的第三方开发软件或浏览器',
-      ctxMenuAppsSummaryIde: '开发软件',
-      ctxMenuAppsSummaryBrowser: '浏览器',
-      ctxMenuAppsSummaryOther: '终端/预览',
-      ctxMenuRescan: '重新扫描',
-      ctxGroupIde: '开发软件打开',
-      ctxGroupBrowser: '浏览器打开',
-      ctxGroupViewer: '应用打开',
-      ctxGroupSystem: '系统与目录',
-      ctxGroupCopy: '复制',
       ctxOpenDefault: '系统默认打开',
       ctxOpenDefaultBrowser: '默认浏览器打开',
       ctxRevealFinder: '在访达中显示',
@@ -1585,6 +1611,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxCopyLink: '复制链接',
       ctxCopySelection: '复制选中内容',
       ctxShiftHint: 'Shift + 右键打开原菜单',
+      ctxAddOpenWith: '增加打开方式',
       ctxCopiedPath: '已复制路径',
       ctxCopiedRelPath: '已复制相对路径',
       ctxCopiedName: '已复制文件名',
@@ -1593,7 +1620,28 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxNotFound: '本地未找到该文件',
       ctxOpenFailed: '打开失败，请重试',
       ctxDirLabel: '目录',
-      ctxBadgeRec: '推荐'
+      ctxBadgeRec: '推荐',
+      ctxCustomLabel: '自定义打开方式',
+      ctxCustomDesc: '添加任意本机软件（支持从列表选取、系统弹窗浏览或输入路径），将在右键菜单顶部置顶显示。',
+      ctxCustomAdd: '+ 添加软件',
+      ctxCustomClose: '收起',
+      ctxCustomPick: '选择本地软件…',
+      ctxCustomPicking: '选择中…',
+      ctxCustomPickFailed: '未打开系统选择框，请改用下方搜索或路径添加',
+      ctxCustomSearchPlaceholder: '搜索本机已安装软件名称或路径…',
+      ctxCustomManualTitle: '或填写任意程序路径',
+      ctxCustomNamePlaceholder: '显示名称（选填）',
+      ctxCustomPathPlaceholder: '/Applications/Typora.app',
+      ctxCustomSubmit: '添加',
+      ctxCustomEmpty: '暂未添加自定义软件；点「+ 添加软件」或「选择本地软件…」加入',
+      ctxCustomPickerEmpty: '没有匹配的本机软件',
+      ctxCustomPathRequired: '请先填写软件路径',
+      ctxCustomPathNotFound: '未找到该路径对应的软件，请检查后重试',
+      ctxCustomExists: '该软件已在自定义列表中',
+      ctxCustomAdded: '已添加到自定义打开方式',
+      ctxTargetFile: '文件',
+      ctxTargetUrl: '网页',
+      ctxTargetAll: '全部'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -1711,16 +1759,6 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       skillFailed: 'Switch failed, please retry',
       ctxMenuLabel: 'Context Menu Enhancement',
       ctxMenuDesc: 'Right-click files or web links in conversations to open with local editors, browsers, or Finder; hold Shift + Right-Click for the native menu.',
-      ctxMenuAppsEmpty: 'No matching local editors or browsers detected',
-      ctxMenuAppsSummaryIde: 'Editors',
-      ctxMenuAppsSummaryBrowser: 'Browsers',
-      ctxMenuAppsSummaryOther: 'Tools',
-      ctxMenuRescan: 'Rescan',
-      ctxGroupIde: 'Open in Editor',
-      ctxGroupBrowser: 'Open in Browser',
-      ctxGroupViewer: 'Open with App',
-      ctxGroupSystem: 'System & Folder',
-      ctxGroupCopy: 'Copy',
       ctxOpenDefault: 'Open with Default App',
       ctxOpenDefaultBrowser: 'Open in Default Browser',
       ctxRevealFinder: 'Reveal in Finder',
@@ -1737,6 +1775,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxCopyLink: 'Copy Link',
       ctxCopySelection: 'Copy Selection',
       ctxShiftHint: 'Shift + Right-Click for native menu',
+      ctxAddOpenWith: 'Add Open With…',
       ctxCopiedPath: 'Path copied',
       ctxCopiedRelPath: 'Relative path copied',
       ctxCopiedName: 'File name copied',
@@ -1745,7 +1784,28 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxNotFound: 'File not found on disk',
       ctxOpenFailed: 'Failed to open, please try again',
       ctxDirLabel: 'Folder',
-      ctxBadgeRec: 'Best'
+      ctxBadgeRec: 'Best',
+      ctxCustomLabel: 'Custom Open With',
+      ctxCustomDesc: 'Add any local application (pick from list, browse, or enter a path) to pin it at the top of the context menu.',
+      ctxCustomAdd: '+ Add App',
+      ctxCustomClose: 'Hide',
+      ctxCustomPick: 'Browse App…',
+      ctxCustomPicking: 'Picking…',
+      ctxCustomPickFailed: 'Could not open picker; use search or path input below',
+      ctxCustomSearchPlaceholder: 'Search installed apps by name or path…',
+      ctxCustomManualTitle: 'Or add by executable / .app path',
+      ctxCustomNamePlaceholder: 'Display name (optional)',
+      ctxCustomPathPlaceholder: '/Applications/Typora.app',
+      ctxCustomSubmit: 'Add',
+      ctxCustomEmpty: 'No custom apps added yet; click + Add App or Browse App…',
+      ctxCustomPickerEmpty: 'No matching installed apps',
+      ctxCustomPathRequired: 'Please enter an application path',
+      ctxCustomPathNotFound: 'Application not found at that path',
+      ctxCustomExists: 'This application is already in the list',
+      ctxCustomAdded: 'Added to Custom Open With',
+      ctxTargetFile: 'Files',
+      ctxTargetUrl: 'Links',
+      ctxTargetAll: 'All'
     }
   };
 
@@ -1793,8 +1853,44 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     enhanceModel: 'auto',
     skillBarEnabled: true,
     composerSkills: ['ponytail'],
-    contextMenuEnhance: true
+    contextMenuEnhance: true,
+    customOpenApps: []
   };
+
+  function normalizeCustomOpenAppsClient(raw) {
+    if (!Array.isArray(raw)) return [];
+    const bs = String.fromCharCode(92);
+    const out = [];
+    const seen = new Set();
+    const seenIds = new Set();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      let p = String(item.path || '').trim();
+      if (!p || p.includes(String.fromCharCode(0))) continue;
+      let normalized = p.split(bs).join('/');
+      while (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+      if (p.length > 1) {
+        while (p.length > 1 && (p.endsWith('/') || p.endsWith(bs))) p = p.slice(0, -1);
+      }
+      const key = normalized.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const base = normalized.split('/').pop() || normalized;
+      const inferred = base.replace(/\.(app|exe|lnk|bat|cmd)$/i, '') || base;
+      const name = String(item.name || '').trim() || inferred;
+      const target = ['file', 'url', 'all'].includes(item.target) ? item.target : 'file';
+      let id = String(item.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!id || seenIds.has(id)) {
+        let h = 5381;
+        for (let i = 0; i < key.length; i += 1) h = ((h * 33) ^ key.charCodeAt(i)) >>> 0;
+        id = 'capp-' + h;
+        while (seenIds.has(id)) id += 'x';
+      }
+      seenIds.add(id);
+      out.push({ id, name, path: p, target });
+    }
+    return out;
+  }
 
   function resolveLang(langSetting) {
     if (langSetting === 'zh' || langSetting === 'en') return langSetting;
@@ -1839,7 +1935,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           .filter(n => typeof n === 'string' && n.trim())
           .map(n => n.trim()))]
         : [...DEFAULT_SETTINGS.composerSkills],
-      contextMenuEnhance: source.contextMenuEnhance !== false
+      contextMenuEnhance: source.contextMenuEnhance !== false,
+      customOpenApps: normalizeCustomOpenAppsClient(source.customOpenApps)
     };
   }
 
@@ -2994,24 +3091,66 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     .agx-enhance-btn[data-tip="true"] .agx-enh-tip,
     .agx-enhance-undo:hover .agx-enh-tip { opacity: 1; transform: translate(-50%, 0); }
 
-    /* 对话右键增强菜单与设置页应用列表 */
-    #\${SETTINGS_PANEL_ID} .gqs-ctx-summary {
-      display: flex; flex-direction: column; gap: 6px;
-    }
-    #\${SETTINGS_PANEL_ID} .gqs-ctx-pills {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
-    }
-    #\${SETTINGS_PANEL_ID} .gqs-ctx-pill {
-      display: inline-flex; align-items: center; gap: 4px;
-      padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 1.45;
+    /* 设置页自定义打开方式选择器 */
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-picker {
+      display: flex; flex-direction: column; gap: 8px;
+      margin: 0 16px 12px; padding: 10px;
+      border-radius: 10px;
       border: 1px solid color-mix(in srgb, var(--foreground, #000) 14%, transparent);
-      background: color-mix(in srgb, var(--foreground, #000) 5%, transparent);
-      color: var(--foreground, inherit);
+      background: var(--background, color-mix(in srgb, var(--foreground, #000) 4%, transparent));
     }
-    #\${SETTINGS_PANEL_ID} .gqs-ctx-pill[data-cat="browser"] {
-      border-color: rgba(37, 99, 235, 0.28);
-      background: rgba(37, 99, 235, 0.08);
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-picker[data-disabled="true"] { opacity: 0.45; pointer-events: none; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-picker-list {
+      display: flex; flex-direction: column; gap: 2px; max-height: 172px; overflow-y: auto;
     }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pick {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+      padding: 6px 8px; border: 0; border-radius: 7px; background: transparent;
+      color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pick:hover {
+      background: color-mix(in srgb, var(--foreground, #000) 9%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pick-name { font-weight: 500; white-space: nowrap; flex-shrink: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pick-path {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 11px; color: var(--muted-foreground, #888);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-input {
+      width: 100%; box-sizing: border-box; padding: 6px 9px; border-radius: 8px;
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+      background: var(--background, var(--card, transparent));
+      color: var(--foreground, inherit); font: inherit; font-size: 12px; outline: none;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-input:focus { border-color: #2563eb; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-manual {
+      display: flex; flex-direction: column; gap: 6px;
+      padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.2)) 75%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-manual-row { display: flex; align-items: center; gap: 6px; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-manual-row .gqs-ctx-input-name { flex: 0 0 136px; width: 136px; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-manual-row .gqs-ctx-input-path { flex: 1 1 auto; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-target-seg {
+      display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px;
+      background: color-mix(in srgb, var(--foreground, #000) 6%, transparent);
+      border: 1px solid color-mix(in srgb, var(--foreground, #000) 10%, transparent);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-tbtn {
+      appearance: none; border: 0; border-radius: 6px; padding: 3px 7px;
+      background: transparent; color: var(--muted-foreground, #888);
+      font: inherit; font-size: 11px; font-weight: 500; cursor: pointer;
+      transition: background-color 110ms ease, color 110ms ease;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-tbtn:hover { color: var(--foreground, inherit); }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-tbtn[data-active="true"] {
+      background: var(--background, var(--card, #fff)); color: var(--foreground, inherit);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1); font-weight: 600;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-error {
+      font-size: 11.5px; color: #dc2626; line-height: 1.4;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-error[hidden] { display: none; }
     #\${CONTEXT_MENU_ID} {
       position: fixed; z-index: 2147483200;
       box-sizing: border-box; min-width: 248px; max-width: 320px; max-height: min(76vh, 520px);
@@ -3058,10 +3197,6 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       font-size: 10.5px; color: var(--muted-foreground, #888);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    #\${CONTEXT_MENU_ID} .agx-cm-group {
-      padding: 5px 8px 2px; font-size: 10.5px; font-weight: 600;
-      color: var(--muted-foreground, #888); opacity: 0.8;
     }
     #\${CONTEXT_MENU_ID} .agx-cm-item {
       width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
@@ -3177,7 +3312,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     // skill 开关：units 由宿主扫描后推回来，客户端只缓存展示与乐观状态
     skills: { units: [], loading: false, error: '', pickerOpen: false },
     localApps: window.__antigravityXState?.localApps || { platform: '', apps: [] },
-    workspaces: window.__antigravityXState?.workspaces || { byConversation: {}, byProject: {}, list: [] }
+    workspaces: window.__antigravityXState?.workspaces || { byConversation: {}, byProject: {}, list: [] },
+    ctxPicker: {
+      open: false,
+      loading: false,
+      picking: false,
+      allApps: [],
+      query: '',
+      manualName: '',
+      manualPath: '',
+      manualTarget: 'file',
+      error: '',
+      pendingResolveId: ''
+    }
   };
   window.__antigravityXState = state;
 
@@ -3889,18 +4036,61 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ? (noteObj.notes?.[noteLang]?.length ? noteObj.notes[noteLang] : (noteObj.notes?.zh || noteObj.notes?.en || []))
       : [];
 
-    const detectedApps = Array.isArray(state.localApps?.apps) ? state.localApps.apps : [];
-    const ideApps = detectedApps.filter(a => a.category === 'ide');
-    const browserApps = detectedApps.filter(a => a.category === 'browser');
-    const toolApps = detectedApps.filter(a => a.category === 'terminal' || a.category === 'viewer' || a.category === 'office' || a.category === 'media');
-    const ctxSummaryHtml = detectedApps.length
-      ? \`<div class="gqs-ctx-pills">
-          \${ideApps.slice(0, 6).map(a => \`<span class="gqs-ctx-pill" data-cat="ide">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
-          \${ideApps.length > 6 ? \`<span class="gqs-ctx-pill">+\${ideApps.length - 6} \${escapeHtml(t('ctxMenuAppsSummaryIde'))}</span>\` : ''}
-          \${browserApps.slice(0, 5).map(a => \`<span class="gqs-ctx-pill" data-cat="browser">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
-          \${toolApps.slice(0, 3).map(a => \`<span class="gqs-ctx-pill" data-cat="tool">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
-        </div>\`
-      : \`<div class="gqs-desc">\${t('ctxMenuAppsEmpty')}</div>\`;
+    const customApps = Array.isArray(cfg.customOpenApps) ? cfg.customOpenApps : [];
+    const customSectionHtml = \`
+      <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.contextMenuEnhance}">
+        <div>
+          <div class="gqs-label" style="font-size:12.5px;font-weight:500">\${t('ctxCustomLabel')}</div>
+          <div class="gqs-desc">\${t('ctxCustomDesc')}</div>
+        </div>
+        <div class="gqs-seg">
+          <button type="button" class="gqs-pill" data-ctx-custom-pick\${state.ctxPicker.picking ? ' disabled' : ''}>\${state.ctxPicker.picking ? t('ctxCustomPicking') : t('ctxCustomPick')}</button>
+          <button type="button" class="gqs-pill" data-ctx-custom-add>\${state.ctxPicker.open ? t('ctxCustomClose') : t('ctxCustomAdd')}</button>
+        </div>
+      </div>
+      \${state.ctxPicker.open && cfg.contextMenuEnhance ? \`
+        <div class="gqs-ctx-picker">
+          <input type="search" class="gqs-ctx-input" data-ctx-search value="\${escapeHtml(state.ctxPicker.query)}" placeholder="\${escapeHtml(t('ctxCustomSearchPlaceholder'))}" />
+          <div class="gqs-ctx-picker-list">\${renderCtxPickerListHtml()}</div>
+          <div class="gqs-ctx-manual">
+            <div class="gqs-desc" style="font-weight:500">\${t('ctxCustomManualTitle')}</div>
+            <div class="gqs-ctx-manual-row">
+              <input type="text" class="gqs-ctx-input gqs-ctx-input-name" data-ctx-manual-name value="\${escapeHtml(state.ctxPicker.manualName)}" placeholder="\${escapeHtml(t('ctxCustomNamePlaceholder'))}" />
+              <input type="text" class="gqs-ctx-input gqs-ctx-input-path" data-ctx-manual-path value="\${escapeHtml(state.ctxPicker.manualPath)}" placeholder="\${escapeHtml(t('ctxCustomPathPlaceholder'))}" />
+            </div>
+            <div class="gqs-ctx-manual-row" style="justify-content:space-between">
+              <div class="gqs-ctx-target-seg">
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="file" data-active="\${state.ctxPicker.manualTarget === 'file'}">\${t('ctxTargetFile')}</button>
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="url" data-active="\${state.ctxPicker.manualTarget === 'url'}">\${t('ctxTargetUrl')}</button>
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="all" data-active="\${state.ctxPicker.manualTarget === 'all'}">\${t('ctxTargetAll')}</button>
+              </div>
+              <button type="button" class="gqs-pill gqs-btn-primary" data-ctx-manual-submit>\${t('ctxCustomSubmit')}</button>
+            </div>
+            <div class="gqs-ctx-error" data-ctx-error\${state.ctxPicker.error ? '' : ' hidden'}>\${escapeHtml(state.ctxPicker.error || '')}</div>
+          </div>
+        </div>
+      \` : (state.ctxPicker.error ? \`<div class="gqs-row gqs-row-sub"><div class="gqs-ctx-error" data-ctx-error>\${escapeHtml(state.ctxPicker.error)}</div></div>\` : '')}
+      <div class="gqs-skills gqs-ctx-custom-list" data-disabled="\${!cfg.contextMenuEnhance}">
+        \${customApps.length ? customApps.map(app => \`
+          <div class="gqs-skill-item" data-ctx-app-row="\${escapeHtml(app.id)}">
+            <div class="gqs-skill-info">
+              <div class="gqs-skill-head">
+                <span class="gqs-skill-name">\${escapeHtml(app.name)}</span>
+              </div>
+              <div class="gqs-skill-desc" title="\${escapeHtml(app.path)}">\${escapeHtml(app.path)}</div>
+            </div>
+            <div class="gqs-skill-actions">
+              <div class="gqs-ctx-target-seg">
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-target-app="\${escapeHtml(app.id)}" data-ctx-target="file" data-active="\${app.target === 'file'}">\${t('ctxTargetFile')}</button>
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-target-app="\${escapeHtml(app.id)}" data-ctx-target="url" data-active="\${app.target === 'url'}">\${t('ctxTargetUrl')}</button>
+                <button type="button" class="gqs-ctx-tbtn" data-ctx-target-app="\${escapeHtml(app.id)}" data-ctx-target="all" data-active="\${app.target === 'all'}">\${t('ctxTargetAll')}</button>
+              </div>
+              <button type="button" class="gqs-skill-remove" data-ctx-custom-remove="\${escapeHtml(app.id)}" title="\${escapeHtml(t('skillRemove'))}" aria-label="\${escapeHtml(t('skillRemove'))}">×</button>
+            </div>
+          </div>
+        \`).join('') : \`<div class="gqs-desc">\${t('ctxCustomEmpty')}</div>\`}
+      </div>
+    \`;
 
     const generalTabHtml = \`
       <div class="gqs-section">
@@ -3911,10 +4101,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           </div>
           \${renderSwitch('contextMenuEnhance', cfg.contextMenuEnhance)}
         </div>
-        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.contextMenuEnhance}">
-          <div class="gqs-ctx-summary">\${ctxSummaryHtml}</div>
-          <button type="button" class="gqs-pill" data-ctx-rescan>\${t('ctxMenuRescan')}</button>
-        </div>
+        \${customSectionHtml}
       </div>
 
       <div class="gqs-section">
@@ -4021,19 +4208,98 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         }
       });
     });
-    panel.querySelectorAll('[data-ctx-rescan]').forEach(btn => {
+    const setCtxInlineError = (msg) => {
+      state.ctxPicker.error = msg || '';
+      const errEl = panel.querySelector('[data-ctx-error]');
+      if (errEl) {
+        errEl.textContent = state.ctxPicker.error;
+        errEl.hidden = !state.ctxPicker.error;
+      }
+    };
+    const bindCtxPickerListEvents = () => {
+      panel.querySelectorAll('[data-ctx-pick-idx]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.getAttribute('data-ctx-pick-idx'));
+          const items = filteredCtxPickerApps();
+          const chosen = items[idx];
+          if (!chosen) return;
+          addCustomOpenApp({ name: chosen.name, path: chosen.path, target: chosen.suggestedTarget || 'file' });
+        });
+      });
+    };
+    bindCtxPickerListEvents();
+    panel.querySelectorAll('[data-ctx-custom-add]').forEach(btn => {
       btn.addEventListener('click', () => {
-        if (typeof window.__antigravityXContextAction === 'function') {
-          btn.disabled = true;
-          btn.textContent = t('skillScanning');
-          try { window.__antigravityXContextAction(JSON.stringify({ action: 'refreshApps' })); } catch {}
-          setTimeout(() => {
-            if (btn.isConnected && btn.disabled) {
-              btn.disabled = false;
-              btn.textContent = t('ctxMenuRescan');
-            }
-          }, 2500);
+        state.ctxPicker.open = !state.ctxPicker.open;
+        state.ctxPicker.error = '';
+        if (state.ctxPicker.open && !state.ctxPicker.allApps.length) {
+          requestAllLocalApps();
         }
+        renderSettingsPanel();
+      });
+    });
+    panel.querySelectorAll('[data-ctx-custom-pick]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        requestPickCustomApp();
+      });
+    });
+    panel.querySelectorAll('[data-ctx-search]').forEach(input => {
+      input.addEventListener('input', () => {
+        state.ctxPicker.query = input.value;
+        const listEl = panel.querySelector('.gqs-ctx-picker-list');
+        if (listEl) {
+          listEl.innerHTML = renderCtxPickerListHtml();
+          bindCtxPickerListEvents();
+        }
+      });
+    });
+    panel.querySelectorAll('[data-ctx-manual-name]').forEach(input => {
+      input.addEventListener('input', () => {
+        state.ctxPicker.manualName = input.value;
+        if (state.ctxPicker.error) setCtxInlineError('');
+      });
+    });
+    panel.querySelectorAll('[data-ctx-manual-path]').forEach(input => {
+      input.addEventListener('input', () => {
+        state.ctxPicker.manualPath = input.value;
+        if (state.ctxPicker.error) setCtxInlineError('');
+      });
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitManualCustomApp(setCtxInlineError);
+        }
+      });
+    });
+    panel.querySelectorAll('[data-ctx-manual-target]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const nextTarget = btn.getAttribute('data-ctx-manual-target');
+        if (!['file', 'url', 'all'].includes(nextTarget)) return;
+        state.ctxPicker.manualTarget = nextTarget;
+        panel.querySelectorAll('[data-ctx-manual-target]').forEach(b => {
+          b.dataset.active = b === btn ? 'true' : 'false';
+        });
+      });
+    });
+    panel.querySelectorAll('[data-ctx-manual-submit]').forEach(btn => {
+      btn.addEventListener('click', () => submitManualCustomApp(setCtxInlineError));
+    });
+    panel.querySelectorAll('[data-ctx-target-app]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-ctx-target-app');
+        const nextTarget = btn.getAttribute('data-ctx-target');
+        if (!id || !['file', 'url', 'all'].includes(nextTarget)) return;
+        const nextList = (state.settings.customOpenApps || []).map(a => a.id === id ? { ...a, target: nextTarget } : a);
+        saveSettings({ ...state.settings, customOpenApps: nextList });
+      });
+    });
+    panel.querySelectorAll('[data-ctx-custom-remove]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-ctx-custom-remove');
+        saveSettings({
+          ...state.settings,
+          customOpenApps: (state.settings.customOpenApps || []).filter(a => a.id !== id)
+        });
       });
     });
     panel.querySelectorAll('[data-lang]').forEach(btn => {
@@ -7177,9 +7443,6 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         list: Array.isArray(payload.workspaces.list) ? payload.workspaces.list : []
       };
     }
-    if (settingsActive && state.settings.masterEnabled && state.settingsTab === 'general') {
-      renderSettingsPanel();
-    }
   };
 
   window.__antigravityXContextActionResult = (res) => {
@@ -7188,6 +7451,160 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       showContextToast(t('ctxNotFound'), true);
     } else if (res.reason !== 'invalid-app') {
       showContextToast(t('ctxOpenFailed'), true);
+    }
+  };
+
+  function filteredCtxPickerApps() {
+    const all = Array.isArray(state.ctxPicker.allApps) ? state.ctxPicker.allApps : [];
+    const bs = String.fromCharCode(92);
+    const normKey = (p) => {
+      let s = String(p || '').trim().split(bs).join('/');
+      while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+      return s.toLowerCase();
+    };
+    const addedSet = new Set((state.settings.customOpenApps || []).map(a => normKey(a.path)));
+    const q = String(state.ctxPicker.query || '').trim().toLowerCase();
+    return all.filter(app => {
+      if (!app || !app.path || addedSet.has(normKey(app.path))) return false;
+      if (!q) return true;
+      return String(app.name || '').toLowerCase().includes(q) || String(app.path || '').toLowerCase().includes(q);
+    });
+  }
+
+  function renderCtxPickerListHtml() {
+    if (state.ctxPicker.loading) {
+      return '<div class="gqs-desc" style="padding:4px 6px">' + escapeHtml(t('skillScanning')) + '</div>';
+    }
+    const items = filteredCtxPickerApps();
+    if (!items.length) {
+      return '<div class="gqs-desc" style="padding:4px 6px">' + escapeHtml(t('ctxCustomPickerEmpty')) + '</div>';
+    }
+    return items.slice(0, 80).map((app, idx) =>
+      '<button type="button" class="gqs-ctx-pick" data-ctx-pick-idx="' + idx + '">' +
+        '<span class="gqs-ctx-pick-name">' + escapeHtml(app.name) + '</span>' +
+        '<span class="gqs-ctx-pick-path" title="' + escapeHtml(app.path) + '">' + escapeHtml(app.path) + '</span>' +
+      '</button>'
+    ).join('');
+  }
+
+  function addCustomOpenApp(entry) {
+    const prev = Array.isArray(state.settings.customOpenApps) ? state.settings.customOpenApps : [];
+    const next = normalizeCustomOpenAppsClient([...prev, entry]);
+    if (next.length === prev.length) {
+      state.ctxPicker.error = t('ctxCustomExists');
+      showContextToast(t('ctxCustomExists'));
+      if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
+      return false;
+    }
+    state.ctxPicker.error = '';
+    saveSettings({ ...state.settings, customOpenApps: next });
+    showContextToast(t('ctxCustomAdded'));
+    return true;
+  }
+
+  function requestAllLocalApps() {
+    const host = window.__antigravityXContextAction;
+    if (typeof host !== 'function') return;
+    state.ctxPicker.loading = true;
+    try { host(JSON.stringify({ action: 'scanAllApps' })); } catch { state.ctxPicker.loading = false; }
+  }
+
+  function requestPickCustomApp() {
+    const host = window.__antigravityXContextAction;
+    if (typeof host !== 'function' || state.ctxPicker.picking) return;
+    state.ctxPicker.picking = true;
+    state.ctxPicker.error = '';
+    if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
+    const requestId = 'pick-' + Date.now() + '-' + (++ctxActionSeq);
+    try {
+      host(JSON.stringify({ action: 'pickCustomApp', requestId }));
+    } catch {
+      state.ctxPicker.picking = false;
+      state.ctxPicker.error = t('ctxCustomPickFailed');
+      if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
+    }
+  }
+
+  function submitManualCustomApp(onInlineErr) {
+    const p = String(state.ctxPicker.manualPath || '').trim();
+    if (!p) {
+      if (typeof onInlineErr === 'function') onInlineErr(t('ctxCustomPathRequired'));
+      return;
+    }
+    const host = window.__antigravityXContextAction;
+    if (typeof host !== 'function') {
+      if (typeof onInlineErr === 'function') onInlineErr(t('ctxOpenFailed'));
+      return;
+    }
+    const requestId = 'res-' + Date.now() + '-' + (++ctxActionSeq);
+    state.ctxPicker.pendingResolveId = requestId;
+    if (typeof onInlineErr === 'function') onInlineErr('');
+    try {
+      host(JSON.stringify({
+        action: 'resolveAppPath',
+        requestId,
+        path: p,
+        name: String(state.ctxPicker.manualName || '').trim(),
+        target: state.ctxPicker.manualTarget
+      }));
+    } catch {
+      state.ctxPicker.pendingResolveId = '';
+      if (typeof onInlineErr === 'function') onInlineErr(t('ctxOpenFailed'));
+    }
+  }
+
+  window.__antigravityXAllLocalApps = (payload) => {
+    state.ctxPicker.loading = false;
+    state.ctxPicker.allApps = Array.isArray(payload?.apps) ? payload.apps : [];
+    if (settingsActive && state.settings.masterEnabled && state.settingsTab === 'general' && state.ctxPicker.open) {
+      const panel = document.getElementById(SETTINGS_PANEL_ID);
+      const listEl = panel?.querySelector('.gqs-ctx-picker-list');
+      const searchEl = panel?.querySelector('[data-ctx-search]');
+      if (listEl && searchEl && document.activeElement === searchEl) {
+        listEl.innerHTML = renderCtxPickerListHtml();
+        listEl.querySelectorAll('[data-ctx-pick-idx]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const chosen = filteredCtxPickerApps()[Number(btn.getAttribute('data-ctx-pick-idx'))];
+            if (chosen) addCustomOpenApp({ name: chosen.name, path: chosen.path, target: chosen.suggestedTarget || 'file' });
+          });
+        });
+      } else {
+        renderSettingsPanel();
+      }
+    }
+  };
+
+  window.__antigravityXPickAppResult = (res) => {
+    state.ctxPicker.picking = false;
+    if (!res || !res.ok) {
+      state.ctxPicker.error = t('ctxCustomPickFailed');
+      if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
+      return;
+    }
+    if (!res.cancelled && res.path) {
+      addCustomOpenApp({
+        name: res.name || '',
+        path: res.path,
+        target: res.suggestedTarget || 'file'
+      });
+    } else if (settingsActive && state.settingsTab === 'general') {
+      renderSettingsPanel();
+    }
+  };
+
+  window.__antigravityXResolveAppResult = (res) => {
+    if (!res) return;
+    if (res.requestId && state.ctxPicker.pendingResolveId && res.requestId !== state.ctxPicker.pendingResolveId) return;
+    state.ctxPicker.pendingResolveId = '';
+    if (!res.ok) {
+      state.ctxPicker.error = t('ctxCustomPathNotFound');
+      if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
+      return;
+    }
+    if (addCustomOpenApp({ name: res.name || '', path: res.path, target: res.target || state.ctxPicker.manualTarget })) {
+      state.ctxPicker.manualName = '';
+      state.ctxPicker.manualPath = '';
+      if (settingsActive && state.settingsTab === 'general') renderSettingsPanel();
     }
   };
 
@@ -7282,9 +7699,31 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       preview: '<svg viewBox="0 0 20 20" fill="none"><circle cx="9.2" cy="9.2" r="5.5" stroke="#0ea5e9" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="#0ea5e9" stroke-width="1.8" stroke-linecap="round"/></svg>',
       office: '<svg viewBox="0 0 20 20" fill="none"><rect x="3.5" y="3" width="13" height="14" rx="2.5" stroke="#ef4444" stroke-width="1.5"/><path d="M6.8 7.5H13.2M6.8 10.3H13.2M6.8 13.1H11.2" stroke="#ef4444" stroke-width="1.4" stroke-linecap="round"/></svg>',
       media: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.5"/><path d="M8.3 7.2L13.4 10L8.3 12.8V7.2Z" fill="currentColor"/></svg>',
+      custom: '<svg viewBox="0 0 20 20" fill="none"><rect x="3" y="3.5" width="14" height="13" rx="3" stroke="#6366f1" stroke-width="1.5"/><path d="M7 10H13M10 7V13" stroke="#6366f1" stroke-width="1.6" stroke-linecap="round"/></svg>',
+      add: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M7 10H13M10 7V13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
       default: '<svg viewBox="0 0 20 20" fill="none"><path d="M7 13L13.5 6.5M8.5 6.2H13.8V11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3" stroke="currentColor" stroke-width="1.3" opacity="0.55"/></svg>'
     };
     return icons[key] || icons.file;
+  }
+
+  function inferCustomAppIconKey(app) {
+    const hay = (String(app?.name || '') + ' ' + String(app?.path || '')).toLowerCase();
+    if (hay.includes('visual studio code') || hay.includes('vscode')) return 'vscode';
+    if (hay.includes('cursor')) return 'cursor';
+    if (hay.includes('xcode')) return 'xcode';
+    if (hay.includes('android studio')) return 'android-studio';
+    if (hay.includes('deveco')) return 'deveco';
+    if (hay.includes('safari')) return 'safari';
+    if (hay.includes('edge')) return 'edge';
+    if (hay.includes('chrome')) return 'chrome';
+    if (hay.includes('firefox')) return 'firefox';
+    if (hay.includes('terminal') || hay.includes('iterm') || hay.includes('warp') || hay.includes('ghostty') || hay.includes('kitty') || hay.includes('alacritty')) return 'terminal';
+    if (hay.includes('typora') || hay.includes('obsidian') || hay.includes('markdown')) return 'markdown';
+    if (hay.includes('preview')) return 'preview';
+    if (hay.includes('textedit')) return 'textedit';
+    if (hay.includes('wps') || hay.includes('word') || hay.includes('excel') || hay.includes('powerpoint') || hay.includes('pages') || hay.includes('numbers') || hay.includes('keynote')) return 'office';
+    if (hay.includes('iina') || hay.includes('vlc') || hay.includes('quicktime')) return 'media';
+    return 'custom';
   }
 
   function isInsideConversationContent(el) {
@@ -7465,6 +7904,17 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return score;
   }
 
+  function openCustomOpenWithSettings(targetKind) {
+    state.settingsTab = 'general';
+    state.ctxPicker.open = true;
+    state.ctxPicker.error = '';
+    state.ctxPicker.manualTarget = targetKind === 'url' ? 'url' : 'file';
+    if (!state.ctxPicker.allApps.length) {
+      requestAllLocalApps();
+    }
+    openPluginSettings();
+  }
+
   function buildContextMenuModel(target, selectionText) {
     const apps = Array.isArray(state.localApps?.apps) ? state.localApps.apps : [];
     const platform = resolveCtxPlatform();
@@ -7481,6 +7931,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       : (platform === 'win32' ? t('ctxOpenDirExplorer') : t('ctxOpenDirLinux'));
 
     const sections = [];
+    const addOpenWithSection = {
+      items: [{
+        label: t('ctxAddOpenWith'),
+        icon: ctxIconSvg('add'),
+        run: () => openCustomOpenWithSettings(target.kind)
+      }]
+    };
+    const customApps = Array.isArray(state.settings.customOpenApps) ? state.settings.customOpenApps : [];
+    const matchedCustomApps = customApps.filter(a => a && a.path && (a.target === 'all' || a.target === target.kind));
+    if (matchedCustomApps.length) {
+      sections.push({
+        items: matchedCustomApps.map(app => ({
+          label: app.name,
+          icon: ctxIconSvg(inferCustomAppIconKey(app)),
+          run: () => sendContextAction({
+            action: 'openCustomApp',
+            customAppId: app.id,
+            targetType: target.kind,
+            target: target.kind === 'url' ? target.url : target.path
+          })
+        }))
+      });
+    }
 
     if (target.kind === 'url') {
       const browserItems = [
@@ -7495,7 +7968,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           run: () => sendContextAction({ action: 'openWithApp', appId: app.id, targetType: 'url', target: target.url })
         }))
       ];
-      sections.push({ title: t('ctxGroupBrowser'), items: browserItems });
+      sections.push({ items: browserItems });
 
       const copyItems = [
         {
@@ -7511,7 +7984,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           run: () => copyPlainText(selectionText, 'ctxCopiedText')
         });
       }
-      sections.push({ title: t('ctxGroupCopy'), items: copyItems });
+      sections.push({ items: copyItems });
+      sections.push(addOpenWithSection);
       return {
         header: {
           kind: 'url',
@@ -7574,13 +8048,12 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           run: () => sendContextAction({ action: 'openInTerminal', targetType: 'file', target: target.path })
         });
       }
-      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+      sections.push({ items: sysItems });
       const ideItems = buildRankedIdes();
-      if (ideItems.length) sections.push({ title: t('ctxGroupIde'), items: ideItems });
+      if (ideItems.length) sections.push({ items: ideItems });
     } else if (isWebFile) {
       if (browserApps.length) {
         sections.push({
-          title: t('ctxGroupBrowser'),
           items: browserApps.map(app => ({
             label: displayAppName(app),
             icon: ctxIconSvg(app.iconKey || 'browser'),
@@ -7589,7 +8062,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         });
       }
       const ideItems = buildRankedIdes();
-      if (ideItems.length) sections.push({ title: t('ctxGroupIde'), items: ideItems });
+      if (ideItems.length) sections.push({ items: ideItems });
       const sysItems = [
         {
           label: revealLabel,
@@ -7604,7 +8077,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
         });
       }
-      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+      sections.push({ items: sysItems });
     } else if (isImage || isPdf || isWord || isExcel || isPpt || isMedia) {
       const matchedViewers = viewerApps.filter(app => {
         const tags = Array.isArray(app.tags) ? app.tags : [];
@@ -7626,11 +8099,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         icon: ctxIconSvg('default'),
         run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
       });
-      sections.push({ title: t('ctxGroupViewer'), items: viewerItems });
+      sections.push({ items: viewerItems });
 
       if ((isImage || isPdf) && browserApps.length) {
         sections.push({
-          title: t('ctxGroupBrowser'),
           items: browserApps.map(app => ({
             label: displayAppName(app),
             icon: ctxIconSvg(app.iconKey || 'browser'),
@@ -7639,7 +8111,6 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         });
       }
       sections.push({
-        title: t('ctxGroupSystem'),
         items: [{
           label: revealLabel,
           icon: ctxIconSvg('finder'),
@@ -7649,7 +8120,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     } else {
       const ideItems = buildRankedIdes();
       if (ideItems.length) {
-        sections.push({ title: t('ctxGroupIde'), items: ideItems });
+        sections.push({ items: ideItems });
       }
       const sysItems = [
         {
@@ -7675,7 +8146,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
         }
       ];
-      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+      sections.push({ items: sysItems });
     }
 
     const relPath = computeRelativePath(target.path);
@@ -7705,7 +8176,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         run: () => copyPlainText(selectionText, 'ctxCopiedText')
       });
     }
-    sections.push({ title: t('ctxGroupCopy'), items: copyItems });
+    sections.push({ items: copyItems });
+    sections.push(addOpenWithSection);
 
     const headKind = isDir ? 'dir' : (isWebFile ? 'web' : 'code');
     const titleText = target.line > 0 ? target.name + ':' + target.line : target.name;
@@ -7765,10 +8237,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     html += '<div class="agx-cm-sub" title="' + escapeHtml(hdr.subtitle) + '">' + escapeHtml(hdr.subtitle) + '</div>';
     html += '</div></div>';
 
-    model.sections.forEach((sec, secIdx) => {
+    let renderedSections = 0;
+    model.sections.forEach((sec) => {
       if (!sec.items || !sec.items.length) return;
-      if (secIdx > 0) html += '<div class="agx-cm-sep"></div>';
-      if (sec.title) html += '<div class="agx-cm-group">' + escapeHtml(sec.title) + '</div>';
+      if (renderedSections > 0) html += '<div class="agx-cm-sep"></div>';
+      renderedSections += 1;
       for (const item of sec.items) {
         const idx = activeCtxItems.length;
         activeCtxItems.push(item);
@@ -8301,6 +8774,30 @@ class CdpSession {
     }).catch(() => {});
   }
 
+  async pushAllLocalApps(payload) {
+    if (!this.ready || !payload) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXAllLocalApps?.(${JSON.stringify(payload)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  async pushPickAppResult(result) {
+    if (!this.ready || !result) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXPickAppResult?.(${JSON.stringify(result)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  async pushResolveAppResult(result) {
+    if (!this.ready || !result) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXResolveAppResult?.(${JSON.stringify(result)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
   // 幂等挂载：前端脚本自带版本守卫，重复调用只有第一次真正挂载，
   // 挂载后立刻补推一次设置/模型/额度，避免重载后卡片空窗到下一个 20s 刷新。
   mount(reason = 'manual') {
@@ -8360,7 +8857,9 @@ class CdpSession {
         new Promise((r) => setTimeout(r, 600))
       ]);
     }
-    await this.pushLocalApps(getPublicLocalAppsPayload());
+    const localAppsPayload = getPublicLocalAppsPayload();
+    if (!lastLocalAppsSig) lastLocalAppsSig = localAppsPayload.apps.map(a => a.id).join(',');
+    await this.pushLocalApps(localAppsPayload);
     if (latestModels.length) await this.pushModels(latestModels);
     if (latestQuota) await this.pushQuota(latestQuota);
   }
@@ -8700,6 +9199,9 @@ function applySettingsFromClient(payload, source) {
     logLine('settings payload ignored: invalid JSON');
     return;
   }
+  if (patch && typeof patch === 'object' && 'customOpenApps' in patch) {
+    patch = { ...patch, customOpenApps: normalizeCustomOpenApps(patch.customOpenApps) };
+  }
   const saved = writeHostSettings(patch);
   if (!saved) return;
   for (const session of sessions.values()) {
@@ -8725,6 +9227,7 @@ function openExternalUrl(rawUrl) {
 // --- 右键扩展增强：本机应用扫描、路径/URL 校验与外部打开 ---
 const LOCAL_APP_CACHE_MS = 60_000;
 let localAppsCache = { at: 0, platform: process.platform, apps: [] };
+let lastLocalAppsSig = '';
 const discoveredAppsById = new Map();
 
 const MAC_APP_SPECS = [
@@ -8789,7 +9292,7 @@ const MAC_APP_SPECS = [
   { id: 'quicktime', name: 'QuickTime Player', bundles: ['QuickTime Player.app'], category: 'media', iconKey: 'media', tags: ['media'] }
 ];
 
-function scanMacBundles() {
+function collectMacBundlePaths() {
   const home = homedir();
   const roots = [
     '/Applications',
@@ -8802,7 +9305,7 @@ function scanMacBundles() {
   const found = new Map();
   const recordBundle = (name, fullPath) => {
     const key = name.toLowerCase();
-    // 跳过当前宿主 Antigravity.app 以及未在字典中或未完成安装的临时包
+    // 跳过当前宿主 Antigravity.app 以及尚未安装完成的临时包
     if (key === 'antigravity.app' || found.has(key)) return;
     if (existsSync(fullPath)) found.set(key, fullPath);
   };
@@ -8819,6 +9322,11 @@ function scanMacBundles() {
     }
   };
   for (const root of roots) scanDir(root, true);
+  return found;
+}
+
+function scanMacBundles() {
+  const found = collectMacBundlePaths();
 
   const apps = [];
   for (const spec of MAC_APP_SPECS) {
@@ -8853,6 +9361,151 @@ function scanMacBundles() {
     });
   }
   return apps;
+}
+
+function inferSuggestedTargetByPath(appPath) {
+  const name = inferCustomAppName(appPath).toLowerCase();
+  if (/(safari|chrome|edge|firefox|arc|brave|opera|vivaldi|orion|zen|dia|chromium)/i.test(name)) {
+    return 'all';
+  }
+  return 'file';
+}
+
+function scanAllInstalledApps() {
+  if (process.platform === 'darwin') {
+    const found = collectMacBundlePaths();
+    const specByBundle = new Map();
+    for (const spec of MAC_APP_SPECS) {
+      for (const b of spec.bundles) specByBundle.set(b.toLowerCase(), spec);
+    }
+    const list = [];
+    for (const [lowerBundle, fullPath] of found.entries()) {
+      const spec = specByBundle.get(lowerBundle);
+      const name = spec?.name || inferCustomAppName(fullPath);
+      const suggestedTarget = spec?.category === 'browser' ? 'all' : 'file';
+      const iconKey = spec?.iconKey || 'custom';
+      list.push({ name, path: fullPath, suggestedTarget, iconKey });
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return list;
+  }
+  const base = process.platform === 'win32' ? scanWinApps() : scanLinuxApps();
+  const list = base.map(a => ({
+    name: a.name,
+    path: a.path,
+    suggestedTarget: a.category === 'browser' ? 'all' : 'file',
+    iconKey: a.iconKey || 'custom'
+  }));
+  if (process.platform === 'win32') {
+    const seen = new Set(list.map(x => x.path.toLowerCase()));
+    const dirs = [
+      join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs'),
+      process.env.ProgramFiles || 'C:\\Program Files'
+    ];
+    for (const root of dirs) {
+      for (const ent of safeReaddir(root)) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+        const sub = join(root, ent.name);
+        for (const f of safeReaddir(sub)) {
+          if (!f.isFile() || !/\.exe$/i.test(f.name) || /unins|update|crash|helper|setup|install/i.test(f.name)) continue;
+          const full = join(sub, f.name);
+          if (!seen.has(full.toLowerCase())) {
+            seen.add(full.toLowerCase());
+            list.push({ name: inferCustomAppName(full), path: full, suggestedTarget: inferSuggestedTargetByPath(full), iconKey: 'custom' });
+          }
+        }
+      }
+    }
+  }
+  list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  return list;
+}
+
+let pickingCustomApp = false;
+function pickCustomAppNative() {
+  if (pickingCustomApp) return Promise.resolve({ ok: true, cancelled: true });
+  pickingCustomApp = true;
+  return new Promise((resolve) => {
+    const done = (res) => {
+      pickingCustomApp = false;
+      resolve(res);
+    };
+    if (process.platform === 'darwin') {
+      const script = [
+        'set picked to choose file of type {"com.apple.application-bundle", "public.unix-executable"} with prompt "选择要添加的软件 / Choose an application" default location (POSIX file "/Applications")',
+        'return POSIX path of picked'
+      ].join('\n');
+      execFile('osascript', ['-e', script], { timeout: 120_000 }, (err, stdout, stderr) => {
+        if (err) {
+          const msg = String(stderr || err.message || '');
+          if (/user canceled|-128/i.test(msg)) {
+            done({ ok: true, cancelled: true });
+          } else {
+            logLine(`pickCustomApp osascript failed: ${msg}`);
+            done({ ok: false, reason: 'pick-failed' });
+          }
+          return;
+        }
+        const chosen = String(stdout || '').trim().replace(/\/+$/, '');
+        if (!chosen || !existsSync(chosen)) {
+          done({ ok: true, cancelled: true });
+          return;
+        }
+        done({
+          ok: true,
+          path: chosen,
+          name: inferCustomAppName(chosen),
+          suggestedTarget: inferSuggestedTargetByPath(chosen)
+        });
+      });
+      return;
+    }
+    if (process.platform === 'win32') {
+      const ps = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
+        '$dlg.Title = "选择要添加的软件 / Choose an application"',
+        '$dlg.Filter = "Applications (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd|All files (*.*)|*.*"',
+        '$dlg.DereferenceLinks = $true',
+        'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }'
+      ].join('; ');
+      execFile('powershell', ['-NoProfile', '-STA', '-Command', ps], { timeout: 120_000, windowsHide: true }, (err, stdout) => {
+        if (err) {
+          done({ ok: false, reason: 'pick-failed' });
+          return;
+        }
+        const chosen = String(stdout || '').trim();
+        if (!chosen || !existsSync(chosen)) {
+          done({ ok: true, cancelled: true });
+          return;
+        }
+        done({
+          ok: true,
+          path: chosen,
+          name: inferCustomAppName(chosen),
+          suggestedTarget: inferSuggestedTargetByPath(chosen)
+        });
+      });
+      return;
+    }
+    execFile('zenity', ['--file-selection', '--title=Choose Application'], { timeout: 120_000 }, (err, stdout) => {
+      if (err) {
+        done(err.code === 1 ? { ok: true, cancelled: true } : { ok: false, reason: 'pick-failed' });
+        return;
+      }
+      const chosen = String(stdout || '').trim();
+      if (!chosen || !existsSync(chosen)) {
+        done({ ok: true, cancelled: true });
+        return;
+      }
+      done({
+        ok: true,
+        path: chosen,
+        name: inferCustomAppName(chosen),
+        suggestedTarget: inferSuggestedTargetByPath(chosen)
+      });
+    });
+  });
 }
 
 function scanWinApps() {
@@ -8989,13 +9642,36 @@ async function handleContextActionRequest(session, payload) {
   const line = Number.isFinite(Number(req.line)) && Number(req.line) > 0 ? Math.floor(Number(req.line)) : 0;
   const openDir = req.openDir === true;
 
-  if (action === 'refreshApps') {
-    await fetchWorkspaceMap().catch(() => null);
-    const publicPayload = getPublicLocalAppsPayload(true);
-    await session.pushLocalApps(publicPayload);
-    for (const s of sessions.values()) {
-      if (s !== session) void s.pushLocalApps(publicPayload);
+  if (action === 'scanAllApps') {
+    let allApps = [];
+    try {
+      allApps = scanAllInstalledApps();
+    } catch (err) {
+      logLine(`scanAllApps failed: ${err?.message || err}`);
+      await session.pushAllLocalApps({ ok: false, apps: [] });
+      return;
     }
+    await session.pushAllLocalApps({ ok: true, apps: allApps });
+    return;
+  }
+
+  if (action === 'pickCustomApp') {
+    const res = await pickCustomAppNative();
+    await session.pushPickAppResult({ ...res, requestId });
+    return;
+  }
+
+  if (action === 'resolveAppPath') {
+    let p = String(req.path || '').trim();
+    if (p.startsWith('~/')) p = join(homedir(), p.slice(2));
+    if (p.length > 1) p = p.replace(/[\\/]+$/, '');
+    if (!p || p.includes('\0') || !existsSync(p)) {
+      await session.pushResolveAppResult({ ok: false, requestId, reason: 'not-found' });
+      return;
+    }
+    const name = String(req.name || '').trim() || inferCustomAppName(p);
+    const target = ['file', 'url', 'all'].includes(req.target) ? req.target : inferSuggestedTargetByPath(p);
+    await session.pushResolveAppResult({ ok: true, requestId, path: p, name, target });
     return;
   }
 
@@ -9049,6 +9725,32 @@ async function handleContextActionRequest(session, payload) {
         }
       } else {
         spawnDetached(app.path, [safeTarget]);
+      }
+      await succeed();
+      return;
+    }
+
+    if (action === 'openCustomApp') {
+      const customId = String(req.customAppId || '').trim();
+      const customList = normalizeCustomOpenApps(readHostSettings()?.customOpenApps);
+      const customApp = customList.find(a => a.id === customId);
+      if (!customApp || !existsSync(customApp.path)) {
+        logLine(`context-action custom app not found: ${customId}`);
+        await fail('app-not-found');
+        return;
+      }
+      if ((targetType === 'url' && customApp.target === 'file') || (targetType === 'file' && customApp.target === 'url')) {
+        await fail('invalid-app');
+        return;
+      }
+      if (process.platform === 'darwin') {
+        if (/\.app$/i.test(customApp.path)) {
+          spawnDetached('open', ['-a', customApp.path, safeTarget]);
+        } else {
+          spawnDetached(customApp.path, [safeTarget]);
+        }
+      } else {
+        spawnDetached(customApp.path, [safeTarget]);
       }
       await succeed();
       return;
@@ -9147,10 +9849,14 @@ async function refreshAndBroadcast() {
     refreshing = false;
   }
   const wsChanged = lastWorkspacesSig !== prevWsSig;
+  const localAppsPayload = getPublicLocalAppsPayload();
+  const nextAppsSig = localAppsPayload.apps.map(a => a.id).join(',');
+  const appsChanged = nextAppsSig !== lastLocalAppsSig;
+  if (appsChanged) lastLocalAppsSig = nextAppsSig;
   for (const session of sessions.values()) {
     await session.pushQuota(latestQuota);
     if (latestModels.length) await session.pushModels(latestModels);
-    if (wsChanged) await session.pushLocalApps(getPublicLocalAppsPayload());
+    if (wsChanged || appsChanged) await session.pushLocalApps(localAppsPayload);
   }
 }
 

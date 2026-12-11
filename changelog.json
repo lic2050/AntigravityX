@@ -1,7 +1,17 @@
 {
   "unreleased": {
-    "zh": [],
-    "en": []
+    "zh": [
+      "支持为「右键扩展增强」自定义打开方式：可在设置面板「通用」页搜索添加本机任意软件、通过系统弹窗选择或手动填写可执行路径，支持设置仅用于文件/网页/全部，并在右键菜单顶部置顶「自定义打开」分组显示",
+      "精简右键扩展菜单展示：移除分组标题并隐藏自定义打开方式右侧的「自定义」标签",
+      "移除设置页「右键扩展增强」扫描结果栏与手动重新扫描按钮，改为后台定期静默扫描并在变化时自动更新",
+      "在右键扩展菜单最下方新增「增加打开方式」入口，点击直达设置页「通用」标签并展开自定义打开方式添加面板"
+    ],
+    "en": [
+      "Added Custom Open With apps for Context Menu Enhancement: add any local application in General settings via installed-app search, native file picker, or manual path, configure target scope (Files / Links / All), and access them pinned at the top of the context menu",
+      "Simplified the enhanced context menu by removing section headers and the 'Custom' badge on custom open-with items",
+      "Removed the detected-apps summary bar and manual Rescan button from General settings in favor of silent background app discovery",
+      "Added an 'Add Open With…' entry at the bottom of the enhanced context menu to jump directly to General settings with the custom app picker expanded"
+    ]
   },
   "releases": [
     {
