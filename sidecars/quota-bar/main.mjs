@@ -6,7 +6,7 @@ import {
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, extname, join, relative } from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
@@ -222,8 +222,12 @@ const HOST_SETTING_SEEDS = {
   enhancePrompt: true,
   cardTheme: 'plain',
   panelStyle: 'tab',
+  composerBorderEnabled: true,
+  composerBorderPalette: 'plasma',
+  modelRailEnabled: true,
   skillBarEnabled: true,
-  composerSkills: ['ponytail']
+  composerSkills: ['ponytail'],
+  contextMenuEnhance: true
 };
 
 function seedSettingsDefaults() {
@@ -944,29 +948,68 @@ function safeFileUrlToPath(uri) {
   }
 }
 
+function extractWorkspaceFromSummary(entry) {
+  const candidates = [
+    ...(Array.isArray(entry?.workspaces) ? entry.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
+    ...(Array.isArray(entry?.trajectoryMetadata?.workspaces) ? entry.trajectoryMetadata.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
+    ...(Array.isArray(entry?.trajectoryMetadata?.workspaceUris) ? entry.trajectoryMetadata.workspaceUris : [])
+  ];
+  for (const uri of candidates) {
+    const p = safeFileUrlToPath(uri);
+    if (p && existsSync(p)) return p;
+  }
+  return '';
+}
+
+let latestWorkspaces = { byConversation: {}, byProject: {}, list: [] };
+let lastWorkspacesSig = '';
+
+async function fetchWorkspaceMap() {
+  const data = await callLanguageServer('GetAllCascadeTrajectories', {}, 4000);
+  const summaries = data?.trajectorySummaries;
+  if (!summaries || typeof summaries !== 'object') return latestWorkspaces;
+
+  const byConversation = {};
+  const byProject = {};
+  const projectEntries = [];
+  const listSet = new Set();
+
+  for (const [convId, entry] of Object.entries(summaries)) {
+    const ws = extractWorkspaceFromSummary(entry);
+    if (!ws) continue;
+    byConversation[convId] = ws;
+    listSet.add(ws);
+    const pid = String(entry?.trajectoryMetadata?.projectId || '').trim();
+    if (pid) {
+      projectEntries.push({ pid, ws, mtime: String(entry?.lastModifiedTime || '') });
+    }
+  }
+
+  projectEntries.sort((a, b) => b.mtime.localeCompare(a.mtime));
+  for (const item of projectEntries) {
+    if (!byProject[item.pid]) byProject[item.pid] = item.ws;
+  }
+
+  const list = [...listSet].sort((a, b) => b.length - a.length);
+  const next = { byConversation, byProject, list };
+  const sig = JSON.stringify(next);
+  if (sig !== lastWorkspacesSig) {
+    latestWorkspaces = next;
+    lastWorkspacesSig = sig;
+  }
+  return latestWorkspaces;
+}
+
 async function resolveSessionWorkspace(conversationId, projectId) {
   try {
     const data = await callLanguageServer('GetAllCascadeTrajectories', {}, 4000);
     const summaries = data?.trajectorySummaries;
     if (!summaries || typeof summaries !== 'object') return { workspaceDir: '', title: '' };
 
-    const extractWorkspace = (entry) => {
-      const candidates = [
-        ...(Array.isArray(entry?.workspaces) ? entry.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
-        ...(Array.isArray(entry?.trajectoryMetadata?.workspaces) ? entry.trajectoryMetadata.workspaces.map(w => w?.workspaceFolderAbsoluteUri) : []),
-        ...(Array.isArray(entry?.trajectoryMetadata?.workspaceUris) ? entry.trajectoryMetadata.workspaceUris : [])
-      ];
-      for (const uri of candidates) {
-        const p = safeFileUrlToPath(uri);
-        if (p && existsSync(p)) return p;
-      }
-      return '';
-    };
-
     if (conversationId && summaries[conversationId]) {
       const cur = summaries[conversationId];
       const title = String(cur?.annotations?.title || cur?.summary || '').trim();
-      const workspaceDir = extractWorkspace(cur);
+      const workspaceDir = extractWorkspaceFromSummary(cur);
       if (workspaceDir || title) return { workspaceDir, title };
     }
     if (projectId) {
@@ -974,7 +1017,7 @@ async function resolveSessionWorkspace(conversationId, projectId) {
         .filter(s => s?.trajectoryMetadata?.projectId === projectId)
         .sort((a, b) => String(b?.lastModifiedTime || '').localeCompare(String(a?.lastModifiedTime || '')));
       for (const entry of matched) {
-        const workspaceDir = extractWorkspace(entry);
+        const workspaceDir = extractWorkspaceFromSummary(entry);
         if (workspaceDir) return { workspaceDir, title: '' };
       }
     }
@@ -1366,8 +1409,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     document.getElementById('antigravity-x-card')?.remove();
   }
   // 旧版残留节点无条件清理：旧脚本可能未导出 cleanup 或已提前退出
-  ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel']
+  ['gemini-quota-widget-style', 'gemini-quota-card', 'gemini-quota-working-beam', 'gemini-quota-settings-nav', 'gemini-quota-settings-panel',
+   'antigravity-x-working-beam', 'antigravity-x-composer-border', 'antigravity-x-model-rail-wrap',
+   'antigravity-x-model-popover', 'antigravity-x-max-thinking-badge', 'antigravity-x-rail-shockwave',
+   'antigravity-x-enhance-btn', 'antigravity-x-enhance-undo', 'antigravity-x-skill-bar',
+   'antigravity-x-context-menu', 'antigravity-x-ctx-toast']
     .forEach((id) => document.getElementById(id)?.remove());
+  document.querySelectorAll('[data-agx-owned="true"]').forEach((el) => el.remove());
+  document.querySelectorAll('[data-agx-native-model="hidden"]').forEach((el) => el.removeAttribute('data-agx-native-model'));
 
   const STYLE_ID = 'antigravity-x-widget-style';
   const WIDGET_ID = 'antigravity-x-card';
@@ -1380,6 +1429,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const ENHANCE_BTN_ID = 'antigravity-x-enhance-btn';
   const ENHANCE_UNDO_ID = 'antigravity-x-enhance-undo';
   const SKILL_BAR_ID = 'antigravity-x-skill-bar';
+  const COMPOSER_BORDER_ID = 'antigravity-x-composer-border';
+  const MODEL_RAIL_WRAP_ID = 'antigravity-x-model-rail-wrap';
+  const MODEL_POPOVER_ID = 'antigravity-x-model-popover';
+  const EFFORT_POPOVER_ID = 'antigravity-x-effort-popover';
+  const MAX_BADGE_ID = 'antigravity-x-max-thinking-badge';
+  const RAIL_SHOCKWAVE_ID = 'antigravity-x-rail-shockwave';
+  const CONTEXT_MENU_ID = 'antigravity-x-context-menu';
+  const CONTEXT_TOAST_ID = 'antigravity-x-ctx-toast';
+  const CTX_INDICATOR_SYNCED_KEY = 'antigravity-x-ctx-indicator-synced';
   const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
   const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
   const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -1425,10 +1483,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       cardThemeDesc: '选择额度卡片的背景风格，切换即时生效。',
       cardThemePlain: '素光',
       cardThemeAurora: '极光',
-      cardThemeNeon: '霓虹夜色',
-      cardThemeGlass: '极光玻璃',
-      cardThemeCoral: '暖阳珊瑚',
-      cardThemeGrid: '科技点阵',
+      cardThemePlasma: '紫金',
+      cardThemeStellar: '星途',
+      cardThemeGlacier: '冰川',
+      cardThemeSunset: '暮霞',
+      cardThemeCyber: '赛博',
       beamLabel: '工作时输入框流光',
       beamDesc: 'AI 运行时沿输入框外框平滑旋转流光光环，空闲时淡出零占用。',
       beamSpeedLabel: '流光速度',
@@ -1439,6 +1498,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       paletteGlacier: '冰川',
       paletteSunset: '暮霞',
       paletteCyber: '赛博',
+      palettePlasma: '紫金',
+      composerBorderLabel: '输入框边框',
+      composerBorderDesc: '为输入框常驻显示柔和彩色呼吸边框，AI 工作中自动让位给流光动画。',
+      composerBorderPaletteLabel: '边框配色',
+      modelRailLabel: '模型与思考强度分离',
+      modelRailDesc: '在输入框左下角分别通过独立弹窗选择模型与思考强度；开启时自动静默打开系统「上下文与配额指示器」。',
+      modelPickerTitle: '选择模型',
+      effortPickerTitle: '思考强度',
+      modelRailFallback: '未自动匹配到原生选项，已展开原生列表',
+      orchestratorPrimaryPrefix: '主模型',
       updateLabel: '检查更新',
       updateDesc: '检查 GitHub 上的新版本，当前版本',
       checkUpdate: '检查更新',
@@ -1487,7 +1556,44 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       skillEmpty: '还没有添加任何 skill',
       skillHint: '启停通过搬移 skill 目录实现，立即对新会话生效；已经开始的对话可能仍带着旧规则。',
       skillPending: '切换中…',
-      skillFailed: '切换失败，请重试'
+      skillFailed: '切换失败，请重试',
+      ctxMenuLabel: '右键扩展增强',
+      ctxMenuDesc: '右键点击对话里的文件或网页链接时，弹出增强菜单选择用本机开发软件、浏览器或访达打开；按住 Shift 右键可打开原菜单。',
+      ctxMenuAppsEmpty: '暂未发现匹配的第三方开发软件或浏览器',
+      ctxMenuAppsSummaryIde: '开发软件',
+      ctxMenuAppsSummaryBrowser: '浏览器',
+      ctxMenuAppsSummaryOther: '终端/预览',
+      ctxMenuRescan: '重新扫描',
+      ctxGroupIde: '开发软件打开',
+      ctxGroupBrowser: '浏览器打开',
+      ctxGroupViewer: '应用打开',
+      ctxGroupSystem: '系统与目录',
+      ctxGroupCopy: '复制',
+      ctxOpenDefault: '系统默认打开',
+      ctxOpenDefaultBrowser: '默认浏览器打开',
+      ctxRevealFinder: '在访达中显示',
+      ctxRevealExplorer: '在文件资源管理器中显示',
+      ctxRevealLinux: '在文件管理器中显示',
+      ctxOpenDirFinder: '在访达中打开',
+      ctxOpenDirExplorer: '在文件资源管理器中打开',
+      ctxOpenDirLinux: '在文件管理器中打开',
+      ctxOpenTerminal: '在终端中打开目录',
+      ctxOpenTerminalIn: '在 {app} 中打开目录',
+      ctxCopyPath: '复制路径',
+      ctxCopyRelPath: '复制相对路径',
+      ctxCopyName: '复制文件名',
+      ctxCopyLink: '复制链接',
+      ctxCopySelection: '复制选中内容',
+      ctxShiftHint: 'Shift + 右键打开原菜单',
+      ctxCopiedPath: '已复制路径',
+      ctxCopiedRelPath: '已复制相对路径',
+      ctxCopiedName: '已复制文件名',
+      ctxCopiedLink: '已复制链接',
+      ctxCopiedText: '已复制选中内容',
+      ctxNotFound: '本地未找到该文件',
+      ctxOpenFailed: '打开失败，请重试',
+      ctxDirLabel: '目录',
+      ctxBadgeRec: '推荐'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -1529,10 +1635,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       cardThemeDesc: 'Choose the quota card surface style. Changes apply instantly.',
       cardThemePlain: 'Soft Glow',
       cardThemeAurora: 'Aurora',
-      cardThemeNeon: 'Neon Night',
-      cardThemeGlass: 'Aurora Glass',
-      cardThemeCoral: 'Warm Coral',
-      cardThemeGrid: 'Tech Grid',
+      cardThemePlasma: 'Plasma',
+      cardThemeStellar: 'Stellar',
+      cardThemeGlacier: 'Glacier',
+      cardThemeSunset: 'Sunset',
+      cardThemeCyber: 'Cyber',
       beamLabel: 'Working Composer Glow',
       beamDesc: 'Smoothly animate a glowing border around the input box while AI is working.',
       beamSpeedLabel: 'Glow Speed',
@@ -1543,6 +1650,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       paletteGlacier: 'Glacier',
       paletteSunset: 'Sunset',
       paletteCyber: 'Cyber',
+      palettePlasma: 'Plasma',
+      composerBorderLabel: 'Composer Border',
+      composerBorderDesc: 'Show a subtle colored breathing border around the input box; yields automatically to working glow.',
+      composerBorderPaletteLabel: 'Border Palette',
+      modelRailLabel: 'Split Model & Reasoning Picker',
+      modelRailDesc: 'Pick model and reasoning effort from separate popovers in the composer; silently enables the native Context & Quota Indicator when turned on.',
+      modelPickerTitle: 'Select Model',
+      effortPickerTitle: 'Reasoning Effort',
+      modelRailFallback: 'Opened native model menu',
+      orchestratorPrimaryPrefix: 'Primary',
       updateLabel: 'Updates',
       updateDesc: 'Check GitHub for a newer version. Current version',
       checkUpdate: 'Check for updates',
@@ -1591,7 +1708,44 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       skillEmpty: 'No skill added yet',
       skillHint: 'Toggling moves the skill folder, effective for new sessions; a running conversation may keep the old rules.',
       skillPending: 'Switching…',
-      skillFailed: 'Switch failed, please retry'
+      skillFailed: 'Switch failed, please retry',
+      ctxMenuLabel: 'Context Menu Enhancement',
+      ctxMenuDesc: 'Right-click files or web links in conversations to open with local editors, browsers, or Finder; hold Shift + Right-Click for the native menu.',
+      ctxMenuAppsEmpty: 'No matching local editors or browsers detected',
+      ctxMenuAppsSummaryIde: 'Editors',
+      ctxMenuAppsSummaryBrowser: 'Browsers',
+      ctxMenuAppsSummaryOther: 'Tools',
+      ctxMenuRescan: 'Rescan',
+      ctxGroupIde: 'Open in Editor',
+      ctxGroupBrowser: 'Open in Browser',
+      ctxGroupViewer: 'Open with App',
+      ctxGroupSystem: 'System & Folder',
+      ctxGroupCopy: 'Copy',
+      ctxOpenDefault: 'Open with Default App',
+      ctxOpenDefaultBrowser: 'Open in Default Browser',
+      ctxRevealFinder: 'Reveal in Finder',
+      ctxRevealExplorer: 'Show in File Explorer',
+      ctxRevealLinux: 'Show in File Manager',
+      ctxOpenDirFinder: 'Open in Finder',
+      ctxOpenDirExplorer: 'Open in File Explorer',
+      ctxOpenDirLinux: 'Open in File Manager',
+      ctxOpenTerminal: 'Open Folder in Terminal',
+      ctxOpenTerminalIn: 'Open Folder in {app}',
+      ctxCopyPath: 'Copy Path',
+      ctxCopyRelPath: 'Copy Relative Path',
+      ctxCopyName: 'Copy File Name',
+      ctxCopyLink: 'Copy Link',
+      ctxCopySelection: 'Copy Selection',
+      ctxShiftHint: 'Shift + Right-Click for native menu',
+      ctxCopiedPath: 'Path copied',
+      ctxCopiedRelPath: 'Relative path copied',
+      ctxCopiedName: 'File name copied',
+      ctxCopiedLink: 'Link copied',
+      ctxCopiedText: 'Selection copied',
+      ctxNotFound: 'File not found on disk',
+      ctxOpenFailed: 'Failed to open, please try again',
+      ctxDirLabel: 'Folder',
+      ctxBadgeRec: 'Best'
     }
   };
 
@@ -1602,16 +1756,23 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     { id: 'cyber', labelKey: 'paletteCyber', colors: ['#00f5d4', '#00bbf9', '#9b5de5', '#f15bb5'] }
   ];
 
-  // 卡片背景主题：与 design/quota-panel-bg-concepts.html 的 1~6 号方案一一对应。
+  const BORDER_PALETTES = [
+    { id: 'plasma', labelKey: 'palettePlasma', colors: ['#6366f1', '#a855f7', '#f59e0b'] },
+    ...PALETTES
+  ];
+
+  // 卡片背景主题：保留素光/极光两款经典风格，新增与输入框边框同源的 5 套配色风格。
   // 每个主题只是一组 CSS 变量（见样式表里的 [data-theme="..."] 规则），切换时无需重建 DOM。
   const CARD_THEMES = [
     { id: 'plain', labelKey: 'cardThemePlain', preview: 'linear-gradient(150deg,#f3f5fa,#e5e9f1)' },
     { id: 'aurora', labelKey: 'cardThemeAurora', preview: 'linear-gradient(135deg,#dfe2ff,#dff3ef)' },
-    { id: 'neon', labelKey: 'cardThemeNeon', preview: 'linear-gradient(150deg,#232744,#15182c)' },
-    { id: 'glass', labelKey: 'cardThemeGlass', preview: 'linear-gradient(135deg,rgba(150,150,255,.9),rgba(150,225,205,.9))' },
-    { id: 'coral', labelKey: 'cardThemeCoral', preview: 'linear-gradient(146deg,#fff0e6,#ffd9cc)' },
-    { id: 'grid', labelKey: 'cardThemeGrid', preview: 'radial-gradient(circle,#8fa2c4 1px,transparent 1.2px) 0 0/6px 6px,linear-gradient(135deg,#f7f9fd,#e7edf7)' }
+    { id: 'plasma', labelKey: 'cardThemePlasma', preview: 'linear-gradient(135deg,#6366f1,#a855f7,#f59e0b)' },
+    { id: 'stellar', labelKey: 'cardThemeStellar', preview: 'linear-gradient(135deg,#3b82f6,#06b6d4,#10b981,#f59e0b,#ec4899)' },
+    { id: 'glacier', labelKey: 'cardThemeGlacier', preview: 'linear-gradient(135deg,#38bdf8,#0ea5e9,#67e8f9,#818cf8)' },
+    { id: 'sunset', labelKey: 'cardThemeSunset', preview: 'linear-gradient(135deg,#fb923c,#f43f5e,#d946ef,#8b5cf6)' },
+    { id: 'cyber', labelKey: 'cardThemeCyber', preview: 'linear-gradient(135deg,#101524 12%,#00f5d4 52%,#9b5de5 78%,#f15bb5)' }
   ];
+  const LEGACY_CARD_THEME_MAP = { neon: 'cyber', glass: 'stellar', coral: 'sunset', grid: 'glacier' };
 
   const DEFAULT_SETTINGS = {
     masterEnabled: true,
@@ -1624,11 +1785,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     beamEnabled: true,
     beamSpeed: 1.0,
     beamPalette: 'stellar',
+    composerBorderEnabled: true,
+    composerBorderPalette: 'plasma',
+    modelRailEnabled: true,
     autoCheckUpdate: true,
     enhancePrompt: true,
     enhanceModel: 'auto',
     skillBarEnabled: true,
-    composerSkills: ['ponytail']
+    composerSkills: ['ponytail'],
+    contextMenuEnhance: true
   };
 
   function resolveLang(langSetting) {
@@ -1650,13 +1815,19 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       showQuota: source.showQuota !== false,
       quotaMode: source.quotaMode === 'gemini' ? 'gemini' : 'all',
       hoverShowThirdParty: source.hoverShowThirdParty !== false,
-      cardTheme: CARD_THEMES.some(th => th.id === source.cardTheme) ? source.cardTheme : 'plain',
+      cardTheme: (() => {
+        const mapped = LEGACY_CARD_THEME_MAP[source.cardTheme] || source.cardTheme;
+        return CARD_THEMES.some(th => th.id === mapped) ? mapped : 'plain';
+      })(),
       panelStyle: source.panelStyle === 'classic' ? 'classic' : 'tab',
       beamEnabled: source.beamEnabled !== false,
       beamSpeed: typeof source.beamSpeed === 'number' && Number.isFinite(source.beamSpeed)
         ? Math.max(0.3, Math.min(2.5, Math.round(source.beamSpeed * 10) / 10))
         : 1.0,
       beamPalette: PALETTES.some(p => p.id === source.beamPalette) ? source.beamPalette : 'stellar',
+      composerBorderEnabled: source.composerBorderEnabled !== false,
+      composerBorderPalette: BORDER_PALETTES.some(p => p.id === source.composerBorderPalette) ? source.composerBorderPalette : 'plasma',
+      modelRailEnabled: source.modelRailEnabled !== false,
       autoCheckUpdate: source.autoCheckUpdate !== false,
       // 缺省即开启：老配置文件里没有这个键时也应显示按钮
       enhancePrompt: source.enhancePrompt !== false,
@@ -1667,7 +1838,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         ? [...new Set(source.composerSkills
           .filter(n => typeof n === 'string' && n.trim())
           .map(n => n.trim()))]
-        : [...DEFAULT_SETTINGS.composerSkills]
+        : [...DEFAULT_SETTINGS.composerSkills],
+      contextMenuEnhance: source.contextMenuEnhance !== false
     };
   }
 
@@ -1765,8 +1937,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       cursor: pointer;
       user-select: none;
     }
-    /* ---- 六套背景主题（与设置页选项卡一一对应） ---- */
-    #\${WIDGET_ID}[data-theme] { --agx-radius: 16px; padding: 10px 11px; }
+    /* ---- 七套背景主题（2 套保留经典 + 5 套输入框边框同源风格） ---- */
+    #\${WIDGET_ID}[data-theme] { position: relative; isolation: isolate; --agx-radius: 16px; padding: 10px 11px; }
+    #\${WIDGET_ID}[data-theme] > * { position: relative; z-index: 2; }
     #\${WIDGET_ID}[data-theme="plain"] {
       --agx-surface: linear-gradient(150deg, #f3f5fa, #e5e9f1);
       --agx-edge: rgba(24,30,48,.07);
@@ -1790,58 +1963,144 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       --agx-track-shadow: inset 2.5px 2.5px 5px rgba(34,42,72,.2), inset -1.5px -1.5px 3px rgba(255,255,255,.92);
       --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(24,30,48,.2);
     }
-    #\${WIDGET_ID}[data-theme="neon"] {
+    #\${WIDGET_ID}[data-theme="plasma"] {
       --agx-surface:
-        radial-gradient(115% 85% at 2% -4%, rgba(124,92,255,.5), rgba(124,92,255,0) 58%),
-        radial-gradient(110% 80% at 104% 104%, rgba(34,211,238,.32), rgba(34,211,238,0) 62%),
-        linear-gradient(150deg, #232744, #15182c);
-      --agx-edge: rgba(158,168,255,.2);
-      --agx-shadow: 0 0 0 1px rgba(158,168,255,.2), 10px 10px 26px rgba(6,8,22,.62), -5px -5px 18px rgba(255,255,255,.05), inset 0 1px 0 rgba(255,255,255,.16);
-      --agx-ink: #f0f3ff; --agx-ink-2: #a8b2d2;
-      --agx-divider: rgba(180,190,220,.2);
+        radial-gradient(115% 88% at 6% -6%, rgba(99,102,241,.16), transparent 58%),
+        radial-gradient(110% 85% at 100% 106%, rgba(245,158,11,.14), transparent 58%),
+        linear-gradient(155deg, #fbfaff 0%, #f1eefb 100%);
+      --agx-edge: transparent;
+      --agx-shadow: 0 14px 28px -18px rgba(99,102,241,.34), 0 3px 10px -4px rgba(245,158,11,.16), inset 0 1px 0 rgba(255,255,255,.95);
+      --agx-ink: #2b2740; --agx-ink-2: #57506e; --agx-ink-3: #8d86a4;
+      --agx-divider: rgba(99,102,241,.18);
+      --agx-tabs-bg: rgba(99,102,241,.08);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(67,56,202,.12);
+      --agx-ind-bg: linear-gradient(180deg, #ffffff, #f6f3ff);
+      --agx-ind-shadow: 0 2px 6px -1px rgba(99,102,241,.24), inset 0 1px 0 #fff;
+      --agx-track-bg: rgba(99,102,241,.1);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(67,56,202,.14);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.48), 0 1px 4px -1px rgba(67,56,202,.2);
+    }
+    #\${WIDGET_ID}[data-theme="plasma"]::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px; z-index: 1; pointer-events: none;
+      background: linear-gradient(135deg, rgba(99,102,241,.72), rgba(168,85,247,.58), rgba(245,158,11,.68));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+    }
+    #\${WIDGET_ID}[data-theme="stellar"] {
+      --agx-surface:
+        radial-gradient(90% 105% at 10% 10%, rgba(59,130,246,.16), transparent 62%),
+        radial-gradient(90% 105% at 92% 94%, rgba(16,185,129,.14), transparent 62%),
+        linear-gradient(160deg, rgba(255,255,255,.86), rgba(248,251,255,.66));
+      --agx-edge: transparent;
+      --agx-shadow: 0 16px 32px -18px rgba(38,65,130,.36), 0 2px 6px rgba(38,65,130,.06), inset 0 1px 0 rgba(255,255,255,.96);
+      --agx-ink: #1f2a44; --agx-ink-2: #4b5875; --agx-ink-3: #818da8;
+      --agx-divider: rgba(59,130,246,.18);
+      --agx-tabs-bg: rgba(255,255,255,.56);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(30,58,138,.1);
+      --agx-ind-bg: #ffffff;
+      --agx-ind-shadow: 0 2px 6px -1px rgba(30,58,138,.2);
+      --agx-track-bg: rgba(255,255,255,.64);
+      --agx-track-shadow: inset 0 1px 2.5px rgba(30,58,138,.14), inset 0 -1px 0 rgba(255,255,255,.9);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 2px 8px -2px rgba(16,163,74,.4);
+      backdrop-filter: blur(14px) saturate(1.45);
+      overflow: hidden;
+    }
+    #\${WIDGET_ID}[data-theme="stellar"]::before {
+      content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 2.5px;
+      border-radius: 0 0 999px 999px; z-index: 3; pointer-events: none;
+      background: linear-gradient(90deg, #3b82f6, #06b6d4, #10b981, #f59e0b, #ec4899);
+      opacity: .9;
+    }
+    #\${WIDGET_ID}[data-theme="stellar"]::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.25px; z-index: 1; pointer-events: none;
+      background: linear-gradient(135deg, rgba(59,130,246,.56), rgba(6,182,212,.45), rgba(16,185,129,.48), rgba(245,158,11,.45), rgba(236,72,153,.52));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+    }
+    #\${WIDGET_ID}[data-theme="glacier"] {
+      --agx-surface:
+        repeating-linear-gradient(135deg, rgba(56,189,248,.035) 0 1px, transparent 1px 11px),
+        radial-gradient(110% 85% at 10% -10%, rgba(103,232,249,.34), transparent 58%),
+        radial-gradient(100% 85% at 96% 106%, rgba(129,140,248,.2), transparent 60%),
+        linear-gradient(164deg, #f9fdff 0%, #ebf6ff 56%, #e3efff 100%);
+      --agx-edge: transparent;
+      --agx-shadow: 0 14px 28px -18px rgba(14,165,233,.38), 0 2px 8px -2px rgba(56,189,248,.16), inset 0 1.5px 0 rgba(255,255,255,.98);
+      --agx-ink: #163047; --agx-ink-2: #3d5b75; --agx-ink-3: #7590aa;
+      --agx-divider: rgba(14,165,233,.2);
+      --agx-tabs-bg: rgba(14,165,233,.09);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(3,105,161,.11);
+      --agx-ind-bg: linear-gradient(180deg, #ffffff, #eef9ff);
+      --agx-ind-shadow: 0 2px 6px -1px rgba(14,165,233,.24), inset 0 1px 0 #fff;
+      --agx-track-bg: rgba(14,165,233,.11);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(3,105,161,.15);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.55), 0 1px 4px -1px rgba(3,105,161,.2);
+    }
+    #\${WIDGET_ID}[data-theme="glacier"]::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px; z-index: 1; pointer-events: none;
+      background: linear-gradient(135deg, rgba(103,232,249,.78), rgba(14,165,233,.62), rgba(129,140,248,.68));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+    }
+    #\${WIDGET_ID}[data-theme="sunset"] {
+      --agx-surface:
+        radial-gradient(115% 88% at 6% -6%, rgba(251,146,60,.2), transparent 58%),
+        radial-gradient(110% 85% at 100% 106%, rgba(139,92,246,.16), transparent 60%),
+        linear-gradient(156deg, #fffaf6 0%, #fff1f2 55%, #f9effc 100%);
+      --agx-edge: transparent;
+      --agx-shadow: 0 14px 28px -18px rgba(244,63,94,.34), 0 3px 10px -4px rgba(139,92,246,.16), inset 0 1px 0 rgba(255,255,255,.96);
+      --agx-ink: #4a2a35; --agx-ink-2: #724b58; --agx-ink-3: #a67d8a;
+      --agx-divider: rgba(244,63,94,.18);
+      --agx-pct-ok: #0d9468; --agx-pct-warn: #c76208; --agx-pct-bad: #d43248;
+      --agx-tabs-bg: rgba(244,63,94,.08);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(136,19,55,.11);
+      --agx-ind-bg: linear-gradient(180deg, #ffffff, #fff4f6);
+      --agx-ind-shadow: 0 2px 6px -1px rgba(244,63,94,.22), inset 0 1px 0 #fff;
+      --agx-track-bg: rgba(244,63,94,.1);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(136,19,55,.13);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 1px 4px -1px rgba(136,19,55,.18);
+    }
+    #\${WIDGET_ID}[data-theme="sunset"]::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px; z-index: 1; pointer-events: none;
+      background: linear-gradient(135deg, rgba(251,146,60,.72), rgba(244,63,94,.62), rgba(217,70,239,.56), rgba(139,92,246,.64));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+    }
+    #\${WIDGET_ID}[data-theme="cyber"] {
+      --agx-surface:
+        radial-gradient(circle, rgba(0,245,212,.11) .85px, transparent 1px) 0 0 / 10px 10px,
+        radial-gradient(110% 85% at 4% -4%, rgba(0,245,212,.22), transparent 56%),
+        radial-gradient(110% 85% at 102% 106%, rgba(241,91,181,.22), transparent 58%),
+        linear-gradient(155deg, #101524 0%, #171d35 100%);
+      --agx-edge: transparent;
+      --agx-shadow: 0 16px 32px -16px rgba(0,187,249,.36), 0 4px 14px -4px rgba(155,93,229,.28), inset 0 1px 0 rgba(255,255,255,.12);
+      --agx-ink: #eef6ff; --agx-ink-2: #bac8e2; --agx-ink-3: #8394b8;
+      --agx-divider: rgba(0,245,212,.18);
+      --agx-tabs-bg: rgba(255,255,255,.06);
+      --agx-tabs-shadow: inset 0 1px 3px rgba(0,0,0,.52);
       --agx-track-bg: rgba(255,255,255,.08);
-      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.5), inset -1px -1px 2px rgba(255,255,255,.1);
-      --agx-fill-shadow: 0 0 10px rgba(74,222,128,.35), inset 0 1px 0 rgba(255,255,255,.45);
-      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
-      --agx-pct-muted: #a8b2d2;
+      --agx-track-shadow: inset 0 1.5px 3px rgba(0,0,0,.55);
+      --agx-fill-shadow: 0 0 10px rgba(0,245,212,.38), inset 0 1px 0 rgba(255,255,255,.45);
+      --agx-pct-ok: #00f5d4; --agx-pct-warn: #fbbf24; --agx-pct-bad: #ff5d8f;
+      --agx-pct-muted: #8fa1c4;
+      --agx-fill-ok: linear-gradient(90deg, #00f5d4, #0ea5e9);
+      --agx-fill-warn: linear-gradient(90deg, #fde047, #f59e0b);
+      --agx-fill-bad: linear-gradient(90deg, #ff6b9d, #e11d48);
     }
-    #\${WIDGET_ID}[data-theme="glass"] {
-      --agx-surface:
-        radial-gradient(82% 118% at 14% 20%, rgba(99,102,241,.34), rgba(99,102,241,0) 74%),
-        radial-gradient(88% 124% at 86% 78%, rgba(16,185,129,.28), rgba(16,185,129,0) 74%),
-        linear-gradient(158deg, rgba(255,255,255,.9), rgba(255,255,255,.58));
-      --agx-edge: rgba(255,255,255,.94);
-      --agx-shadow: 0 16px 32px -18px rgba(38,55,110,.5), 0 2px 6px rgba(38,55,110,.06), inset 0 1px 0 rgba(255,255,255,.95);
-      --agx-ink: #2a3350; --agx-ink-2: #5b6478;
-      --agx-divider: rgba(90,110,160,.25);
-      --agx-track-bg: rgba(255,255,255,.62);
-      --agx-track-shadow: inset 0 1px 3px rgba(38,55,110,.16), inset 0 -1px 0 rgba(255,255,255,.9);
-      --agx-fill-shadow: 0 3px 10px -2px rgba(16,163,74,.5), inset 0 1px 0 rgba(255,255,255,.5);
-      backdrop-filter: blur(14px) saturate(1.4);
-    }
-    #\${WIDGET_ID}[data-theme="coral"] {
-      --agx-surface: linear-gradient(146deg, #fffaf7 0%, #ffeade 36%, #ffd9cc 68%, #fff3ea 100%);
-      --agx-edge: rgba(190,130,110,.18);
-      --agx-shadow: 10px 10px 22px rgba(112,60,40,.17), -10px -10px 22px rgba(255,255,255,.97), inset 0 1px 0 #fff;
-      --agx-ink: #6a4439; --agx-ink-2: #8b6559;
-      --agx-divider: rgba(150,95,75,.22);
-      --agx-track-bg: #f4ded5;
-      --agx-track-shadow: inset 2.5px 2.5px 5px rgba(130,72,50,.18), inset -1.5px -1.5px 3px rgba(255,255,255,.95);
-      --agx-pct-ok: #12885c; --agx-pct-warn: #b45f0a; --agx-pct-bad: #cf4040;
-      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(112,60,40,.18);
-    }
-    #\${WIDGET_ID}[data-theme="grid"] {
-      --agx-surface:
-        radial-gradient(120% 82% at 100% 0%, rgba(34,211,238,.17), rgba(34,211,238,0) 54%),
-        radial-gradient(circle at center, rgba(80,104,152,.18) 1px, rgba(80,104,152,0) 1.25px) 0 0 / 9px 9px,
-        linear-gradient(150deg, #f7f9fd, #e7edf7);
-      --agx-edge: rgba(120,140,190,.22);
-      --agx-shadow: 9px 9px 20px rgba(24,38,60,.16), -9px -9px 20px rgba(255,255,255,.98), inset 0 1px 0 #fff;
-      --agx-ink: #3d4453; --agx-ink-2: #5b6270;
-      --agx-divider: rgba(110,130,170,.24);
-      --agx-track-bg: #e0e9f3;
-      --agx-track-shadow: inset 2px 2px 4px rgba(24,46,72,.19), inset -1px -1px 2px rgba(255,255,255,.95);
-      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.5), 1.5px 1.5px 5px rgba(24,38,60,.18);
+    #\${WIDGET_ID}[data-theme="cyber"]::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px; z-index: 1; pointer-events: none;
+      background: linear-gradient(135deg, rgba(0,245,212,.82), rgba(0,187,249,.72), rgba(155,93,229,.72), rgba(241,91,181,.78));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
     }
 
     /* ---- 深色模式：每套主题保留材质特征，底色转深、文字转亮 ---- */
@@ -1874,61 +2133,80 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
       --agx-pct-muted: #a7b0c4;
     }
-    /* 霓虹夜色 → 本就是深色，深色侧栏下收掉亮白阴影，光晕更融 */
-    #\${WIDGET_ID}[data-scheme="dark"][data-theme="neon"] {
+    /* 紫金 → 深紫墨底，保留紫金角晕与细边 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="plasma"] {
       --agx-surface:
-        radial-gradient(115% 85% at 2% -4%, rgba(124,92,255,.42), rgba(124,92,255,0) 58%),
-        radial-gradient(110% 80% at 104% 104%, rgba(34,211,238,.28), rgba(34,211,238,0) 62%),
-        linear-gradient(150deg, #20243e, #141727);
-      --agx-edge: rgba(158,168,255,.18);
-      --agx-shadow: 0 0 0 1px rgba(158,168,255,.16), 8px 8px 24px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.12);
-      --agx-track-bg: rgba(255,255,255,.07);
-      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.55), inset -1px -1px 2px rgba(255,255,255,.07);
+        radial-gradient(115% 88% at 6% -6%, rgba(99,102,241,.28), transparent 58%),
+        radial-gradient(110% 85% at 100% 106%, rgba(245,158,11,.22), transparent 58%),
+        linear-gradient(155deg, #211c34 0%, #181629 100%);
+      --agx-shadow: 0 14px 28px -18px rgba(0,0,0,.7), 0 3px 10px -4px rgba(139,92,246,.22), inset 0 1px 0 rgba(255,255,255,.09);
+      --agx-ink: #f1efff; --agx-ink-2: #bab5d4; --agx-ink-3: #908ab0;
+      --agx-divider: rgba(167,139,250,.22);
+      --agx-tabs-bg: rgba(255,255,255,.07);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(0,0,0,.45);
+      --agx-track-bg: rgba(255,255,255,.09);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(0,0,0,.45);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 1px 1px 4px rgba(0,0,0,.35);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #bab5d4;
     }
-    /* 极光玻璃 → 半透明深色玻璃 */
-    #\${WIDGET_ID}[data-scheme="dark"][data-theme="glass"] {
+    /* 星途 → 半透明深空玻璃，解决深侧栏透暗底时的亮字对比 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="stellar"] {
       --agx-surface:
-        radial-gradient(82% 118% at 14% 20%, rgba(99,102,241,.32), rgba(99,102,241,0) 74%),
-        radial-gradient(88% 124% at 86% 78%, rgba(16,185,129,.26), rgba(16,185,129,0) 74%),
-        linear-gradient(158deg, rgba(48,53,72,.82), rgba(30,34,48,.68));
-      --agx-edge: rgba(255,255,255,.12);
-      --agx-shadow: 0 16px 32px -18px rgba(0,0,0,.7), 0 2px 6px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.12);
-      --agx-ink: #eef1f8; --agx-ink-2: #aeb6cc;
-      --agx-divider: rgba(160,175,220,.2);
+        radial-gradient(90% 105% at 10% 10%, rgba(59,130,246,.26), transparent 62%),
+        radial-gradient(90% 105% at 92% 94%, rgba(16,185,129,.22), transparent 62%),
+        linear-gradient(160deg, rgba(32,38,56,.84), rgba(20,24,38,.74));
+      --agx-shadow: 0 16px 32px -18px rgba(0,0,0,.72), 0 2px 6px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.12);
+      --agx-ink: #eef2ff; --agx-ink-2: #b3bdd6; --agx-ink-3: #8792b0;
+      --agx-divider: rgba(147,197,253,.2);
+      --agx-tabs-bg: rgba(255,255,255,.07);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(0,0,0,.45);
       --agx-track-bg: rgba(255,255,255,.1);
-      --agx-track-shadow: inset 0 1px 3px rgba(0,0,0,.4), inset 0 -1px 0 rgba(255,255,255,.08);
-      --agx-fill-shadow: 0 3px 10px -2px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.25);
+      --agx-track-shadow: inset 0 1px 3px rgba(0,0,0,.42), inset 0 -1px 0 rgba(255,255,255,.08);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 0 3px 10px -2px rgba(0,0,0,.45);
       --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
-      --agx-pct-muted: #aeb6cc;
+      --agx-pct-muted: #b3bdd6;
     }
-    /* 暖阳珊瑚 → 深暖棕底，保留温度感 */
-    #\${WIDGET_ID}[data-scheme="dark"][data-theme="coral"] {
-      --agx-surface: linear-gradient(146deg, #352924 0%, #3d2d28 36%, #332622 68%, #2c221f 100%);
-      --agx-edge: rgba(230,180,160,.12);
-      --agx-shadow: 8px 8px 20px rgba(0,0,0,.48), -8px -8px 20px rgba(255,235,220,.035), inset 0 1px 0 rgba(255,235,220,.1);
-      --agx-ink: #f4e6dc; --agx-ink-2: #c9a99a;
-      --agx-divider: rgba(230,180,160,.18);
-      --agx-track-bg: #4a3730;
-      --agx-track-shadow: inset 2px 2px 5px rgba(0,0,0,.4), inset -1px -1px 3px rgba(255,220,200,.06);
-      --agx-fill-shadow: inset 0 1px 0 rgba(255,235,220,.22), 1px 1px 4px rgba(0,0,0,.35);
-      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
-      --agx-pct-muted: #c9a99a;
-    }
-    /* 科技点阵 → 深色仪表盘 */
-    #\${WIDGET_ID}[data-scheme="dark"][data-theme="grid"] {
+    /* 冰川 → 深海冰蓝暗底，保留微冰晶斜纹与细边 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="glacier"] {
       --agx-surface:
-        radial-gradient(120% 82% at 100% 0%, rgba(34,211,238,.16), rgba(34,211,238,0) 54%),
-        radial-gradient(circle at center, rgba(140,165,215,.18) 1px, rgba(140,165,215,0) 1.25px) 0 0 / 9px 9px,
-        linear-gradient(150deg, #242a38, #1b202c);
-      --agx-edge: rgba(140,165,215,.16);
-      --agx-shadow: 8px 8px 18px rgba(0,0,0,.45), -8px -8px 18px rgba(255,255,255,.035), inset 0 1px 0 rgba(255,255,255,.08);
-      --agx-ink: #e6ecf5; --agx-ink-2: #a3aec4;
-      --agx-divider: rgba(130,155,200,.2);
-      --agx-track-bg: #343b4b;
-      --agx-track-shadow: inset 2px 2px 4px rgba(0,0,0,.4), inset -1px -1px 2px rgba(255,255,255,.06);
-      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.22), 1px 1px 4px rgba(0,0,0,.35);
+        repeating-linear-gradient(135deg, rgba(56,189,248,.05) 0 1px, transparent 1px 11px),
+        radial-gradient(110% 85% at 10% -10%, rgba(56,189,248,.24), transparent 58%),
+        radial-gradient(100% 85% at 96% 106%, rgba(129,140,248,.2), transparent 60%),
+        linear-gradient(164deg, #172536 0%, #121c2a 100%);
+      --agx-shadow: 0 14px 28px -18px rgba(0,0,0,.7), 0 2px 8px -2px rgba(14,165,233,.2), inset 0 1px 0 rgba(186,230,253,.14);
+      --agx-ink: #e8f5ff; --agx-ink-2: #a3c2db; --agx-ink-3: #7ea0be;
+      --agx-divider: rgba(125,211,252,.2);
+      --agx-tabs-bg: rgba(255,255,255,.07);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(0,0,0,.45);
+      --agx-track-bg: rgba(255,255,255,.09);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(0,0,0,.45);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 1px 1px 4px rgba(0,0,0,.35);
       --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
-      --agx-pct-muted: #a3aec4;
+      --agx-pct-muted: #a3c2db;
+    }
+    /* 暮霞 → 深梅紫暖暮底 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="sunset"] {
+      --agx-surface:
+        radial-gradient(115% 88% at 6% -6%, rgba(251,146,60,.22), transparent 58%),
+        radial-gradient(110% 85% at 100% 106%, rgba(139,92,246,.24), transparent 60%),
+        linear-gradient(156deg, #2c1d28 0%, #211723 100%);
+      --agx-shadow: 0 14px 28px -18px rgba(0,0,0,.72), 0 3px 10px -4px rgba(244,63,94,.2), inset 0 1px 0 rgba(255,228,230,.1);
+      --agx-ink: #fdf2f4; --agx-ink-2: #d8b4be; --agx-ink-3: #ad8592;
+      --agx-divider: rgba(251,113,133,.22);
+      --agx-tabs-bg: rgba(255,255,255,.07);
+      --agx-tabs-shadow: inset 0 1px 2px rgba(0,0,0,.45);
+      --agx-track-bg: rgba(255,255,255,.09);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(0,0,0,.45);
+      --agx-fill-shadow: inset 0 1px 0 rgba(255,255,255,.25), 1px 1px 4px rgba(0,0,0,.35);
+      --agx-pct-ok: #4ade80; --agx-pct-warn: #fbbf24; --agx-pct-bad: #fb7185;
+      --agx-pct-muted: #d8b4be;
+    }
+    /* 赛博 → 本就是深空暗底，深色侧栏下收紧外影使之自然融入 */
+    #\${WIDGET_ID}[data-scheme="dark"][data-theme="cyber"] {
+      --agx-shadow: 0 12px 26px -14px rgba(0,0,0,.75), 0 2px 10px -4px rgba(0,187,249,.22), inset 0 1px 0 rgba(255,255,255,.1);
+      --agx-track-bg: rgba(255,255,255,.07);
+      --agx-track-shadow: inset 0 1.5px 3px rgba(0,0,0,.58);
     }
     /* 悬停不改底色：卡片常驻左下角，鼠标划过时保持稳定外观 */
     #\${WIDGET_ID}[data-compact="true"] { padding: 6px 4px; text-align: center; }
@@ -1937,12 +2215,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       margin-bottom: 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.03em;
       color: var(--agx-ink, var(--foreground, inherit)); opacity: 0.72;
     }
+    #\${WIDGET_ID} .gq-header-left {
+      display: inline-flex; align-items: center; gap: 2px; min-width: 0;
+    }
     #\${WIDGET_ID} .gq-brand,
+    #\${WIDGET_ID} .gq-header-left > span:first-child,
     #\${WIDGET_ID} .gq-header > span:first-child {
       white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis;
     }
     #\${WIDGET_ID} .gq-header-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
-    #\${WIDGET_ID} .gq-tabs + .gq-icon-btn { margin-left: 5px; }
     #\${WIDGET_ID} .gq-icon-btn {
       display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
       width: 22px; height: 22px; padding: 0; border: none; border-radius: 4px;
@@ -2057,17 +2338,261 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     #\${WIDGET_ID} .gq-tabbody .gq-fill { transition: width .46s cubic-bezier(.4,0,.2,1); }
     /* compact 侧栏放不下两个标签，隐藏分段控件，退回单行展示当前 Tab */
     #\${WIDGET_ID}[data-compact="true"] .gq-tabs { display: none; }
-    /* 深色卡（霓虹 / 宿主深色模式）的指示器改暗色，浅色 pill 会在深底上发白 */
-    #\${WIDGET_ID}[data-theme="neon"],
+    /* 深色卡（赛博 / 宿主深色模式）的指示器改暗色，浅色 pill 会在深底上发白 */
+    #\${WIDGET_ID}[data-theme="cyber"],
     #\${WIDGET_ID}[data-scheme="dark"] {
       --agx-ind-bg: linear-gradient(145deg, #3b4058, #2b3044);
       --agx-ind-shadow: 1.5px 1.5px 4px rgba(0,0,0,.5), -1px -1px 3px rgba(255,255,255,.08);
       --agx-ink-3: var(--agx-ink-2);
     }
 
-    #\${BEAM_CANVAS_ID} {
+    .agx-working-beam {
       position: absolute; inset: -6px; width: calc(100% + 12px); height: calc(100% + 12px);
       pointer-events: none; display: block; z-index: 4;
+    }
+
+    /* 独立常驻输入框边框（不与思考强度关联，AI 工作流光时自动淡出让位） */
+    @keyframes agx-cb-breathe {
+      0%, 100% { opacity: 0.78; filter: saturate(1); }
+      50% { opacity: 1; filter: saturate(1.12); }
+    }
+    .agx-composer-border {
+      position: absolute; inset: 0; pointer-events: none; z-index: 3;
+      border-radius: var(--agx-cb-radius, 16px);
+      box-shadow: 0 0 18px -8px var(--agx-cb-glow-a, rgba(139, 92, 246, 0.34)),
+                  0 0 12px -6px var(--agx-cb-glow-b, rgba(245, 158, 11, 0.22));
+      transition: opacity 280ms ease, box-shadow 280ms ease;
+      animation: agx-cb-breathe 3.6s ease-in-out infinite;
+    }
+    .agx-composer-border::before {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px;
+      background: var(--agx-cb-grad, linear-gradient(135deg, #6366f1, #a855f7, #f59e0b));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      opacity: 0.88;
+    }
+    .agx-composer-border[data-yield="true"] {
+      opacity: 0 !important;
+      animation: none !important;
+    }
+
+    /* 原生模型触发按钮无损隐藏（保留节点位置供 React 同步与程序化驱动） */
+    [data-agx-native-model="hidden"] {
+      position: absolute !important; opacity: 0 !important; pointer-events: none !important;
+      width: 1px !important; height: 1px !important; overflow: hidden !important;
+      margin: 0 !important; padding: 0 !important; border: 0 !important;
+    }
+    html[data-agx-silent-menu="true"] [role="menu"],
+    html[data-agx-silent-menu="true"] [role="listbox"]:not(#\${MODEL_POPOVER_ID}):not(#\${EFFORT_POPOVER_ID}),
+    html[data-agx-silent-menu="true"] [data-radix-popper-content-wrapper],
+    html[data-agx-silent-menu="true"] [data-floating-ui-portal],
+    html[data-agx-silent-menu="true"] [data-headlessui-portal] {
+      opacity: 0.001 !important;
+      pointer-events: none !important;
+      transition: none !important;
+    }
+    html[data-agx-silent-settings="true"] [role="dialog"],
+    html[data-agx-silent-settings="true"] [data-radix-dialog-overlay],
+    html[data-agx-silent-settings="true"] [data-state="open"][aria-hidden="true"] {
+      opacity: 0.001 !important;
+      pointer-events: none !important;
+      transition: none !important;
+    }
+
+    /* 方案二：模型单层胶囊 + 行内思考强度微滑轨 */
+    .agx-model-rail-wrap {
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    }
+    .agx-model-rail-wrap .agx-mr-model-btn {
+      display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px;
+      border-radius: 8px; border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+      background: color-mix(in srgb, var(--foreground, #000) 4.5%, transparent);
+      color: var(--foreground, inherit); font: inherit; font-size: 12px; font-weight: 560;
+      cursor: pointer; white-space: nowrap; min-width: 0; max-width: 250px;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+    .agx-model-rail-wrap .agx-mr-model-btn:hover,
+    .agx-model-rail-wrap .agx-mr-model-btn[data-open="true"] {
+      background: color-mix(in srgb, var(--foreground, #000) 9%, transparent);
+      border-color: color-mix(in srgb, var(--foreground, #000) 24%, transparent);
+    }
+    .agx-model-rail-wrap .agx-mr-model-icon {
+      width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+    }
+    .agx-model-rail-wrap .agx-mr-model-icon svg { width: 14px; height: 14px; }
+    .agx-model-rail-wrap .agx-mr-model-name {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .agx-model-rail-wrap .agx-mr-chev {
+      width: 11px; height: 11px; flex: 0 0 auto; opacity: 0.6; transition: transform 160ms ease;
+    }
+    .agx-model-rail-wrap .agx-mr-model-btn[data-open="true"] .agx-mr-chev,
+    .agx-model-rail-wrap .agx-mr-effort-btn[data-open="true"] .agx-mr-chev {
+      transform: rotate(180deg);
+    }
+
+    .agx-model-rail-wrap .agx-mr-effort-btn {
+      position: relative; overflow: hidden;
+      display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px;
+      border-radius: 8px; border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+      background: color-mix(in srgb, var(--foreground, #000) 4.5%, transparent);
+      color: var(--foreground, inherit); font: inherit; font-size: 11.5px; font-weight: 580;
+      cursor: pointer; white-space: nowrap; flex: 0 0 auto; user-select: none;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 220ms ease;
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn:hover,
+    .agx-model-rail-wrap .agx-mr-effort-btn[data-open="true"] {
+      background: color-mix(in srgb, var(--foreground, #000) 9%, transparent);
+      border-color: color-mix(in srgb, var(--foreground, #000) 24%, transparent);
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn::after {
+      content: ""; position: absolute; inset: -40%; opacity: 0; border-radius: inherit;
+      pointer-events: none; z-index: 0;
+      background:
+        radial-gradient(circle at 28% 35%, rgba(255, 255, 255, 0.34), transparent 52%),
+        radial-gradient(circle at 74% 68%, rgba(251, 191, 36, 0.34), transparent 56%);
+      filter: blur(2px);
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn > * { position: relative; z-index: 1; }
+    /* 经 CSS attr() 绘制思考深度英文文案，避免宿主汉化脚本把独立英文单词替换为中文 */
+    .agx-model-rail-wrap .agx-mr-effort-label::after,
+    #\${EFFORT_POPOVER_ID} .agx-mp-title[data-label]::after {
+      content: attr(data-label);
+    }
+
+    /* 最高档思考特效（柔和极光流动 + 输入框粒子点阵涟漪扩散，不改输入框外框） */
+    @keyframes agx-mr-flow {
+      0%, 100% {
+        background-position: 0% 50%;
+        box-shadow: 0 0 10px -1px rgba(99, 102, 241, 0.54), 0 0 18px -4px rgba(168, 85, 247, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.46);
+      }
+      50% {
+        background-position: 100% 50%;
+        box-shadow: 0 0 12px -1px rgba(236, 72, 153, 0.5), 0 0 20px -3px rgba(245, 158, 11, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.54);
+      }
+    }
+    @keyframes agx-mr-ambient {
+      0%, 100% { transform: translate(-8%, -6%) scale(0.95) rotate(0deg); opacity: 0.7; }
+      50% { transform: translate(8%, 6%) scale(1.12) rotate(16deg); opacity: 0.95; }
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn[data-max="true"] {
+      border-color: rgba(255, 255, 255, 0.24);
+      background: linear-gradient(125deg, #6366f1 0%, #a855f7 32%, #ec4899 64%, #f59e0b 86%, #6366f1 100%);
+      background-size: 240% 240%;
+      color: #ffffff; font-weight: 660; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      animation: agx-mr-flow 6s ease-in-out infinite;
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn[data-max="true"]::after {
+      opacity: 0.82; animation: agx-mr-ambient 4.8s ease-in-out infinite;
+    }
+    .agx-model-rail-wrap .agx-mr-effort-btn[data-max="true"] .agx-mr-chev {
+      opacity: 0.9;
+    }
+    .agx-rail-shockwave {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      border-radius: inherit; pointer-events: none; z-index: 3; display: block;
+    }
+
+    /* 单层模型 / 思考强度弹出菜单（液态微弹：轻量弹簧过冲 + 列表项自下而上级联上浮） */
+    #\${MODEL_POPOVER_ID},
+    #\${EFFORT_POPOVER_ID} {
+      position: fixed; z-index: 2147483100; min-width: 246px; max-width: 300px; max-height: 320px; overflow-y: auto;
+      padding: 6px; border-radius: 13px;
+      background: var(--popover, var(--card, #ffffff));
+      color: var(--foreground, inherit);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
+      box-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.36), 0 4px 12px rgba(0, 0, 0, 0.08);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      transform-origin: bottom left;
+      opacity: 0;
+      transform: translateY(8px) scale(0.93);
+      pointer-events: none;
+      will-change: transform, opacity;
+      transition:
+        opacity 135ms cubic-bezier(0.32, 0, 0.67, 0),
+        transform 145ms cubic-bezier(0.32, 0, 0.67, 0);
+    }
+    #\${MODEL_POPOVER_ID}[data-state="open"],
+    #\${EFFORT_POPOVER_ID}[data-state="open"] {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+      transition:
+        opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+        transform 260ms cubic-bezier(0.34, 1.48, 0.64, 1);
+    }
+    #\${EFFORT_POPOVER_ID} { min-width: 220px; max-width: 272px; }
+    #\${MODEL_POPOVER_ID}[hidden],
+    #\${EFFORT_POPOVER_ID}[hidden] { display: none; }
+    #\${MODEL_POPOVER_ID} .agx-mp-head,
+    #\${EFFORT_POPOVER_ID} .agx-mp-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 8px 6px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.03em;
+      color: var(--muted-foreground, #888);
+    }
+    #\${MODEL_POPOVER_ID} .agx-mp-item,
+    #\${EFFORT_POPOVER_ID} .agx-mp-item {
+      width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 8px;
+      border: 0; border-radius: 8px; background: transparent; color: inherit;
+      font: inherit; text-align: left; cursor: pointer;
+      opacity: 0;
+      transform: translateY(5px);
+      transition: background-color 110ms ease, opacity 120ms ease, transform 150ms ease;
+    }
+    #\${MODEL_POPOVER_ID}[data-state="open"] .agx-mp-item,
+    #\${EFFORT_POPOVER_ID}[data-state="open"] .agx-mp-item {
+      opacity: 1;
+      transform: translateY(0);
+      transition:
+        background-color 110ms ease,
+        opacity 180ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--agx-mp-i, 0) * 18ms),
+        transform 220ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--agx-mp-i, 0) * 18ms);
+    }
+    #\${MODEL_POPOVER_ID} .agx-mp-item:hover,
+    #\${EFFORT_POPOVER_ID} .agx-mp-item:hover {
+      background: color-mix(in srgb, var(--foreground, #000) 7%, transparent);
+    }
+    #\${MODEL_POPOVER_ID} .agx-mp-item[data-selected="true"],
+    #\${EFFORT_POPOVER_ID} .agx-mp-item[data-selected="true"] {
+      background: rgba(37, 99, 235, 0.12);
+    }
+    #\${EFFORT_POPOVER_ID} .agx-mp-item[data-max="true"][data-selected="true"] {
+      background: linear-gradient(90deg, rgba(99, 102, 241, 0.16), rgba(236, 72, 153, 0.15), rgba(245, 158, 11, 0.14));
+    }
+    #\${MODEL_POPOVER_ID} .agx-mp-icon,
+    #\${EFFORT_POPOVER_ID} .agx-mp-icon {
+      width: 15px; height: 15px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    }
+    #\${MODEL_POPOVER_ID} .agx-mp-icon svg,
+    #\${EFFORT_POPOVER_ID} .agx-mp-icon svg { width: 15px; height: 15px; }
+    #\${MODEL_POPOVER_ID} .agx-mp-main,
+    #\${EFFORT_POPOVER_ID} .agx-mp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    #\${MODEL_POPOVER_ID} .agx-mp-title,
+    #\${EFFORT_POPOVER_ID} .agx-mp-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #\${MODEL_POPOVER_ID} .agx-mp-sub,
+    #\${EFFORT_POPOVER_ID} .agx-mp-sub { font-size: 10.5px; color: var(--muted-foreground, #888); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #\${MODEL_POPOVER_ID} .agx-mp-check,
+    #\${EFFORT_POPOVER_ID} .agx-mp-check { width: 14px; height: 14px; flex: 0 0 auto; color: #2563eb; opacity: 0; }
+    #\${MODEL_POPOVER_ID} .agx-mp-item[data-selected="true"] .agx-mp-check,
+    #\${EFFORT_POPOVER_ID} .agx-mp-item[data-selected="true"] .agx-mp-check { opacity: 1; }
+    #\${EFFORT_POPOVER_ID} .agx-mp-item[data-max="true"][data-selected="true"] .agx-mp-check { color: #a855f7; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .agx-composer-border,
+      .agx-model-rail-wrap .agx-mr-effort-btn[data-max="true"],
+      .agx-model-rail-wrap .agx-mr-effort-btn[data-max="true"]::after {
+        animation: none !important;
+      }
+      #\${MODEL_POPOVER_ID},
+      #\${EFFORT_POPOVER_ID},
+      #\${MODEL_POPOVER_ID} .agx-mp-item,
+      #\${EFFORT_POPOVER_ID} .agx-mp-item {
+        transition: none !important;
+        transform: none !important;
+      }
     }
 
     #\${SETTINGS_NAV_ID} {
@@ -2264,41 +2789,58 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     #\${UPDATE_TOAST_ID} .gqt-btn:hover { background: var(--accent, rgba(128, 128, 128, 0.12)); }
     #\${UPDATE_TOAST_ID} .gqt-primary { border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }
-    #\${ENHANCE_BTN_ID},
-    #\${ENHANCE_UNDO_ID} {
+    .agx-enhance-btn,
+    .agx-enhance-undo {
       position: relative; display: inline-flex; align-items: center; justify-content: center;
-      width: 26px; height: 26px; padding: 0; margin-right: 2px; flex: 0 0 auto;
-      border: 1px solid transparent; border-radius: 999px;
-      background: transparent; color: var(--foreground, inherit);
+      box-sizing: border-box; width: 28px; height: 28px; padding: 0; margin-right: 4px; flex: 0 0 auto;
+      border: 1px solid rgba(124, 58, 237, 0.38); border-radius: 999px;
+      background: linear-gradient(135deg, rgba(124, 58, 237, 0.16), rgba(236, 72, 153, 0.12));
+      color: #7c3aed;
+      box-shadow: none;
       font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-      font-size: 14px; line-height: 1; cursor: pointer; opacity: 0.72;
-      transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+      font-size: 14px; line-height: 1; cursor: pointer; opacity: 1;
+      transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease, transform 140ms ease, color 140ms ease;
     }
-    #\${ENHANCE_BTN_ID}:hover,
-    #\${ENHANCE_UNDO_ID}:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
-    #\${ENHANCE_BTN_ID}[data-empty="true"] { opacity: 0.5; }
-    #\${ENHANCE_BTN_ID}[data-state="done"] { opacity: 1; color: #2563eb; background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.42); }
-    #\${ENHANCE_BTN_ID}[data-state="modified"] { opacity: 0.92; border-color: rgba(37, 99, 235, 0.25); }
-    #\${ENHANCE_UNDO_ID} { font-size: 13px; color: var(--foreground, inherit); border-color: var(--border, rgba(128, 128, 128, 0.28)); background: color-mix(in srgb, var(--foreground, #000) 6%, transparent); }
-    #\${ENHANCE_UNDO_ID}[data-hidden="true"] { display: none; }
-    #\${ENHANCE_BTN_ID}[data-loading="true"] { opacity: 1; background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.45); }
-    #\${ENHANCE_BTN_ID}[data-loading="true"]:hover { background: rgba(220, 38, 38, 0.12); border-color: rgba(220, 38, 38, 0.45); }
-    #\${ENHANCE_BTN_ID} .agx-enh-spinner {
-      display: none; width: 13px; height: 13px; border-radius: 50%; box-sizing: border-box;
-      border: 2px solid color-mix(in srgb, #2563eb 28%, transparent);
-      border-top-color: #2563eb;
+    body.theme-dark .agx-enhance-btn,
+    html.dark .agx-enhance-btn {
+      color: #c4b5fd;
+      background: linear-gradient(135deg, rgba(139, 92, 246, 0.22), rgba(236, 72, 153, 0.16));
+      border-color: rgba(167, 139, 250, 0.44);
+      box-shadow: none;
+    }
+    .agx-enhance-btn:hover {
+      opacity: 1;
+      background: linear-gradient(135deg, rgba(124, 58, 237, 0.28), rgba(236, 72, 153, 0.22));
+      border-color: rgba(124, 58, 237, 0.68);
+      transform: translateY(-0.5px);
+    }
+    .agx-enhance-undo:hover { opacity: 1; background: color-mix(in srgb, var(--foreground, #000) 14%, transparent); transform: translateY(-0.5px); }
+    .agx-enhance-btn[data-empty="true"] { opacity: 0.8; }
+    .agx-enhance-btn[data-empty="true"]:hover { opacity: 1; }
+    .agx-enhance-btn[data-state="done"] { opacity: 1; color: #2563eb; background: rgba(37, 99, 235, 0.16); border-color: rgba(37, 99, 235, 0.52); box-shadow: none; }
+    body.theme-dark .agx-enhance-btn[data-state="done"],
+    html.dark .agx-enhance-btn[data-state="done"] { color: #60a5fa; border-color: rgba(96, 165, 250, 0.55); }
+    .agx-enhance-btn[data-state="modified"] { opacity: 1; border-color: rgba(124, 58, 237, 0.58); }
+    .agx-enhance-undo { width: 28px; height: 28px; font-size: 13px; color: var(--foreground, inherit); border-color: var(--border, rgba(128, 128, 128, 0.34)); background: color-mix(in srgb, var(--foreground, #000) 8%, transparent); box-shadow: none; }
+    .agx-enhance-undo[data-hidden="true"] { display: none; }
+    .agx-enhance-btn[data-loading="true"] { opacity: 1; background: rgba(124, 58, 237, 0.18); border-color: rgba(124, 58, 237, 0.58); }
+    .agx-enhance-btn[data-loading="true"]:hover { background: rgba(220, 38, 38, 0.14); border-color: rgba(220, 38, 38, 0.52); }
+    .agx-enhance-btn .agx-enh-spinner {
+      display: none; width: 14px; height: 14px; border-radius: 50%; box-sizing: border-box;
+      border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+      border-top-color: currentColor;
       animation: agx-enh-spin 720ms linear infinite;
     }
-    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-icon { display: none; }
-    #\${ENHANCE_BTN_ID}[data-loading="true"] .agx-enh-spinner { display: block; }
+    .agx-enhance-btn[data-loading="true"] .agx-enh-icon { display: none; }
+    .agx-enhance-btn[data-loading="true"] .agx-enh-spinner { display: block; }
     /* 输入框下方的 skill 开关条：沿用宿主变量，深浅色自动跟随 */
-    #\${SKILL_BAR_ID} {
+    .agx-skill-bar {
       display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
       width: 100%; padding: 6px 2px 0;
       font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
     }
-    #\${SKILL_BAR_ID}[data-hidden="true"] { display: none; }
-    #\${SKILL_BAR_ID} .agx-skill-chip {
+    .agx-skill-bar[data-hidden="true"] { display: none; }
+    .agx-skill-bar .agx-skill-chip {
       display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
       height: 24px; padding: 0 9px;
       /* 底色/描边用前景色混合，浅色主题得到浅灰、深色主题得到亮灰，不会和宿主背景糊在一起 */
@@ -2309,29 +2851,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       font: inherit; font-size: 11.5px; line-height: 1; cursor: pointer; opacity: 0.9;
       transition: opacity 120ms ease, border-color 120ms ease, background-color 120ms ease;
     }
-    #\${SKILL_BAR_ID} .agx-skill-chip:hover {
+    .agx-skill-bar .agx-skill-chip:hover {
       opacity: 1; background: color-mix(in srgb, var(--foreground, #000) 13%, transparent);
     }
-    #\${SKILL_BAR_ID} .agx-skill-chip[data-on="true"] {
+    .agx-skill-bar .agx-skill-chip[data-on="true"] {
       opacity: 1; border-color: rgba(37, 99, 235, 0.5); background: rgba(37, 99, 235, 0.12);
     }
-    #\${SKILL_BAR_ID} .agx-skill-dot {
+    .agx-skill-bar .agx-skill-dot {
       width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto;
       background: rgba(140, 140, 140, 0.65);
     }
-    #\${SKILL_BAR_ID} .agx-skill-chip[data-on="true"] .agx-skill-dot {
+    .agx-skill-bar .agx-skill-chip[data-on="true"] .agx-skill-dot {
       background: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
     }
-    #\${SKILL_BAR_ID} .agx-skill-chip[data-pending="true"] { pointer-events: none; }
-    #\${SKILL_BAR_ID} .agx-skill-note { font-size: 11px; opacity: 0.6; }
-    #\${SKILL_BAR_ID} .agx-skill-note[data-error="true"] { color: #dc2626; opacity: 0.9; }
-    #\${SKILL_BAR_ID} .agx-skill-gear {
+    .agx-skill-bar .agx-skill-chip[data-pending="true"] { pointer-events: none; }
+    .agx-skill-bar .agx-skill-note { font-size: 11px; opacity: 0.6; }
+    .agx-skill-bar .agx-skill-note[data-error="true"] { color: #dc2626; opacity: 0.9; }
+    .agx-skill-bar .agx-skill-gear {
       margin-left: auto; display: inline-flex; align-items: center; justify-content: center;
       width: 22px; height: 22px; padding: 0; flex: 0 0 auto;
       border: 1px solid transparent; border-radius: 999px; background: transparent;
       color: inherit; font-size: 12px; line-height: 1; cursor: pointer; opacity: 0.5;
     }
-    #\${SKILL_BAR_ID} .agx-skill-gear:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
+    .agx-skill-bar .agx-skill-gear:hover { opacity: 1; background: var(--accent, rgba(128, 128, 128, 0.16)); }
 
     /* 设置面板里的 skill 清单：Bento 独立子卡片 + 原地滑动开关 */
     #\${SETTINGS_PANEL_ID} .gqs-skills {
@@ -2426,28 +2968,155 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       from { transform: rotate(0deg); }
       to { transform: rotate(360deg); }
     }
-    #\${ENHANCE_BTN_ID}[data-hidden="true"] { display: none; }
-    #\${ENHANCE_BTN_ID}[data-mode="floating"],
-    #\${ENHANCE_UNDO_ID}[data-mode="floating"] {
+    .agx-enhance-btn[data-hidden="true"] { display: none; }
+    .agx-enhance-btn[data-mode="floating"],
+    .agx-enhance-undo[data-mode="floating"] {
       position: fixed; left: 0; top: 0; z-index: 2147483000;
       background: var(--card, rgba(128, 128, 128, 0.10)); border-color: var(--border, rgba(128, 128, 128, 0.28));
     }
-    #\${ENHANCE_BTN_ID} .agx-enh-icon,
-    #\${ENHANCE_UNDO_ID} .agx-enh-icon { display: block; font-size: 14px; line-height: 1; }
-    #\${ENHANCE_BTN_ID} .agx-enh-tip,
-    #\${ENHANCE_UNDO_ID} .agx-enh-tip {
-      position: absolute; right: calc(100% + 8px); top: 50%; z-index: 2147483001;
-      padding: 4px 8px; border-radius: 6px; white-space: nowrap; pointer-events: none;
-      font-size: 11px; font-weight: 400; line-height: 1.3;
-      background: var(--popover, var(--card, #1f1f1f)); color: var(--foreground, #fff);
-      border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-      opacity: 0; transform: translateY(-50%) translateX(2px);
+    .agx-enhance-btn .agx-enh-icon,
+    .agx-enhance-undo .agx-enh-icon { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+    .agx-enhance-btn .agx-enh-icon svg,
+    .agx-enhance-undo .agx-enh-icon svg { display: block; }
+    .agx-enhance-btn .agx-enh-tip,
+    .agx-enhance-undo .agx-enh-tip {
+      position: absolute; bottom: calc(100% + 6px); left: 50%; z-index: 2147483001;
+      padding: 4px 10px; border-radius: 16px; white-space: nowrap; pointer-events: none;
+      font-size: 12px; font-weight: 400; line-height: 1.4;
+      background: var(--card, #131317); color: var(--secondary-foreground, var(--foreground, #bcbdc6));
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.086));
+      box-shadow: inset 0 1px 0 0 var(--border, rgba(255, 255, 255, 0.086)), 0 4px 12px -4px rgba(0, 0, 0, 0.5), 0 1px 2px 0 rgba(0, 0, 0, 0.3);
+      backdrop-filter: blur(20px) saturate(1.6); -webkit-backdrop-filter: blur(20px) saturate(1.6);
+      opacity: 0; transform: translate(-50%, 3px);
       transition: opacity 120ms ease, transform 120ms ease;
     }
-    #\${ENHANCE_BTN_ID}:hover .agx-enh-tip,
-    #\${ENHANCE_BTN_ID}[data-tip="true"] .agx-enh-tip,
-    #\${ENHANCE_UNDO_ID}:hover .agx-enh-tip { opacity: 1; transform: translateY(-50%) translateX(0); }
+    .agx-enhance-btn:hover .agx-enh-tip,
+    .agx-enhance-btn[data-tip="true"] .agx-enh-tip,
+    .agx-enhance-undo:hover .agx-enh-tip { opacity: 1; transform: translate(-50%, 0); }
+
+    /* 对话右键增强菜单与设置页应用列表 */
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-summary {
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pills {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pill {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 1.45;
+      border: 1px solid color-mix(in srgb, var(--foreground, #000) 14%, transparent);
+      background: color-mix(in srgb, var(--foreground, #000) 5%, transparent);
+      color: var(--foreground, inherit);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-ctx-pill[data-cat="browser"] {
+      border-color: rgba(37, 99, 235, 0.28);
+      background: rgba(37, 99, 235, 0.08);
+    }
+    #\${CONTEXT_MENU_ID} {
+      position: fixed; z-index: 2147483200;
+      box-sizing: border-box; min-width: 248px; max-width: 320px; max-height: min(76vh, 520px);
+      overflow-y: auto; padding: 6px; border-radius: 12px; user-select: none;
+      background: color-mix(in srgb, var(--popover, var(--card, #ffffff)) 94%, transparent);
+      backdrop-filter: blur(18px) saturate(1.45); -webkit-backdrop-filter: blur(18px) saturate(1.45);
+      color: var(--foreground, inherit);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
+      box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.34), 0 4px 14px rgba(0, 0, 0, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      opacity: 0; transform: scale(0.96) translateY(-3px);
+      transform-origin: var(--agx-cm-origin, top left);
+      transition: opacity 130ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    #\${CONTEXT_MENU_ID}[data-open="true"] {
+      opacity: 1; transform: scale(1) translateY(0);
+    }
+    #\${CONTEXT_MENU_ID}::-webkit-scrollbar { width: 5px; }
+    #\${CONTEXT_MENU_ID}::-webkit-scrollbar-thumb {
+      border-radius: 999px; background: color-mix(in srgb, var(--foreground, #888) 20%, transparent);
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-header {
+      display: flex; align-items: center; gap: 9px; padding: 6px 8px 8px; margin-bottom: 4px;
+      border-bottom: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.22)) 75%, transparent);
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-ico {
+      width: 26px; height: 26px; border-radius: 7px; flex: 0 0 auto;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: rgba(37, 99, 235, 0.12); color: #2563eb;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-ico[data-kind="url"] { background: rgba(14, 165, 233, 0.13); color: #0284c7; }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-ico[data-kind="dir"] { background: rgba(245, 158, 11, 0.14); color: #d97706; }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-ico[data-kind="web"] { background: rgba(16, 185, 129, 0.13); color: #059669; }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    #\${CONTEXT_MENU_ID} .agx-cm-head-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+    #\${CONTEXT_MENU_ID} .agx-cm-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #\${CONTEXT_MENU_ID} .agx-cm-ext {
+      flex: 0 0 auto; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em;
+      padding: 1px 5px; border-radius: 5px;
+      background: color-mix(in srgb, var(--foreground, #000) 8%, transparent);
+      color: var(--muted-foreground, #888);
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-sub {
+      font-size: 10.5px; color: var(--muted-foreground, #888);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-group {
+      padding: 5px 8px 2px; font-size: 10.5px; font-weight: 600;
+      color: var(--muted-foreground, #888); opacity: 0.8;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-item {
+      width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+      border: 0; border-radius: 7px; background: transparent; color: inherit;
+      font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+      transition: background-color 90ms ease;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-item:hover,
+    #\${CONTEXT_MENU_ID} .agx-cm-item[data-active="true"] {
+      background: color-mix(in srgb, var(--foreground, #000) 8%, transparent);
+      outline: none;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-ico {
+      width: 15px; height: 15px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+      opacity: 0.92;
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-ico svg { width: 15px; height: 15px; display: block; }
+    #\${CONTEXT_MENU_ID} .agx-cm-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #\${CONTEXT_MENU_ID} .agx-cm-tag {
+      flex: 0 0 auto; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      background: rgba(37, 99, 235, 0.14); color: #2563eb;
+    }
+    body.theme-dark #\${CONTEXT_MENU_ID} .agx-cm-tag,
+    html.dark #\${CONTEXT_MENU_ID} .agx-cm-tag {
+      color: #60a5fa; background: rgba(96, 165, 250, 0.16);
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-sep {
+      height: 1px; margin: 4px 4px;
+      background: color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.2)) 75%, transparent);
+    }
+    #\${CONTEXT_MENU_ID} .agx-cm-footer {
+      padding: 4px 8px 2px; font-size: 10px;
+      color: var(--muted-foreground, #888); opacity: 0.65; text-align: right;
+    }
+    #\${CONTEXT_TOAST_ID} {
+      position: fixed; left: 50%; bottom: 26px; z-index: 2147483210;
+      transform: translate(-50%, 6px); opacity: 0; pointer-events: none;
+      padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: color-mix(in srgb, var(--popover, var(--card, #1e1e1e)) 94%, transparent);
+      color: var(--foreground, #fff);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      transition: opacity 150ms ease, transform 150ms ease;
+    }
+    #\${CONTEXT_TOAST_ID}[data-show="true"] { opacity: 1; transform: translate(-50%, 0); }
+    #\${CONTEXT_TOAST_ID}[data-error="true"] { border-color: rgba(239, 68, 68, 0.45); color: #ef4444; }
+    @media (prefers-reduced-motion: reduce) {
+      #\${CONTEXT_MENU_ID},
+      #\${CONTEXT_TOAST_ID} {
+        transition: none !important;
+        transform: none !important;
+      }
+    }
   \`;
   document.head.appendChild(style);
 
@@ -2506,13 +3175,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     updateStatus: null,
     releaseNote: INITIAL_RELEASE_NOTE,
     // skill 开关：units 由宿主扫描后推回来，客户端只缓存展示与乐观状态
-    skills: { units: [], loading: false, error: '', pickerOpen: false }
+    skills: { units: [], loading: false, error: '', pickerOpen: false },
+    localApps: window.__antigravityXState?.localApps || { platform: '', apps: [] },
+    workspaces: window.__antigravityXState?.workspaces || { byConversation: {}, byProject: {}, list: [] }
   };
   window.__antigravityXState = state;
 
   window.__antigravityXModels = (models) => {
     if (!Array.isArray(models)) return;
     state.models = models;
+    syncModelRail();
     if (settingsActive && state.settings.masterEnabled && state.settingsTab === 'composer') {
       const activeSelect = document.querySelector('#' + SETTINGS_PANEL_ID + ' [data-setting-select="enhanceModel"]');
       if (!activeSelect || document.activeElement !== activeSelect) renderSettingsPanel();
@@ -2914,10 +3586,12 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     animateCardHeight(el, () => {
       const header = \`
       <div class="gq-header">
-        <span>\${t('cardTitle')}</span>
+        <span class="gq-header-left">
+          <span>\${t('cardTitle')}</span>
+          <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
+        </span>
         <span class="gq-header-right">
           <span>\${updatedTime}</span>
-          <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
         </span>
       </div>\`;
 
@@ -2928,13 +3602,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         el.dataset.panel = 'tab';
         el.innerHTML = \`
           <div class="gq-header">
-            <span class="gq-brand"><span>\${t('cardTitle')}</span></span>
+            <span class="gq-header-left">
+              <span class="gq-brand"><span>\${t('cardTitle')}</span></span>
+              <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
+            </span>
             <div class="gq-tabs" role="tablist">
               <span class="gq-tabs-ind" aria-hidden="true"></span>
               <button type="button" class="gq-tab\${active === 'gemini' ? ' on' : ''}" data-tab="gemini" role="tab" aria-selected="\${active === 'gemini'}">Gemini</button>
               <button type="button" class="gq-tab\${active === 'claude' ? ' on' : ''}" data-tab="claude" role="tab" aria-selected="\${active === 'claude'}">Claude</button>
             </div>
-            <button type="button" class="gq-icon-btn gq-settings-trigger" title="\${t('openSettings')}">⚙</button>
           </div>
           <div class="gq-tabbody">
             <div class="gq-panel\${active === 'gemini' ? ' is-active' : ''}" data-panel="gemini" role="tabpanel">
@@ -3080,6 +3756,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       <div class="gqs-section">
         <div class="gqs-row">
           <div>
+            <div class="gqs-label">\${t('composerBorderLabel')}</div>
+            <div class="gqs-desc">\${t('composerBorderDesc')}</div>
+          </div>
+          \${renderSwitch('composerBorderEnabled', cfg.composerBorderEnabled)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.composerBorderEnabled}">
+          <div>
+            <div class="gqs-label" style="font-size:12.5px;font-weight:500">\${t('composerBorderPaletteLabel')}</div>
+          </div>
+          <div class="gqs-seg">
+            \${BORDER_PALETTES.map(p => \`
+              <button type="button" class="gqs-pill" data-border-palette="\${p.id}" data-active="\${cfg.composerBorderPalette === p.id}">
+                <span class="gqs-dot" style="background:conic-gradient(\${p.colors.join(',')})"></span>
+                <span>\${t(p.labelKey)}</span>
+              </button>
+            \`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="gqs-section">
+        <div class="gqs-row">
+          <div>
             <div class="gqs-label">\${t('beamLabel')}</div>
             <div class="gqs-desc">\${t('beamDesc')}</div>
           </div>
@@ -3104,6 +3803,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             </div>
             <input type="range" class="gqs-range" data-setting-range="beamSpeed" min="0.3" max="2.5" step="0.1" value="\${cfg.beamSpeed}" />
           </div>
+        </div>
+      </div>
+
+      <div class="gqs-section">
+        <div class="gqs-row">
+          <div>
+            <div class="gqs-label">\${t('modelRailLabel')}</div>
+            <div class="gqs-desc">\${t('modelRailDesc')}</div>
+          </div>
+          \${renderSwitch('modelRailEnabled', cfg.modelRailEnabled)}
         </div>
       </div>
 
@@ -3180,7 +3889,34 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ? (noteObj.notes?.[noteLang]?.length ? noteObj.notes[noteLang] : (noteObj.notes?.zh || noteObj.notes?.en || []))
       : [];
 
+    const detectedApps = Array.isArray(state.localApps?.apps) ? state.localApps.apps : [];
+    const ideApps = detectedApps.filter(a => a.category === 'ide');
+    const browserApps = detectedApps.filter(a => a.category === 'browser');
+    const toolApps = detectedApps.filter(a => a.category === 'terminal' || a.category === 'viewer' || a.category === 'office' || a.category === 'media');
+    const ctxSummaryHtml = detectedApps.length
+      ? \`<div class="gqs-ctx-pills">
+          \${ideApps.slice(0, 6).map(a => \`<span class="gqs-ctx-pill" data-cat="ide">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
+          \${ideApps.length > 6 ? \`<span class="gqs-ctx-pill">+\${ideApps.length - 6} \${escapeHtml(t('ctxMenuAppsSummaryIde'))}</span>\` : ''}
+          \${browserApps.slice(0, 5).map(a => \`<span class="gqs-ctx-pill" data-cat="browser">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
+          \${toolApps.slice(0, 3).map(a => \`<span class="gqs-ctx-pill" data-cat="tool">\${escapeHtml(displayAppName(a))}</span>\`).join('')}
+        </div>\`
+      : \`<div class="gqs-desc">\${t('ctxMenuAppsEmpty')}</div>\`;
+
     const generalTabHtml = \`
+      <div class="gqs-section">
+        <div class="gqs-row">
+          <div>
+            <div class="gqs-label">\${t('ctxMenuLabel')}</div>
+            <div class="gqs-desc">\${t('ctxMenuDesc')}</div>
+          </div>
+          \${renderSwitch('contextMenuEnhance', cfg.contextMenuEnhance)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.contextMenuEnhance}">
+          <div class="gqs-ctx-summary">\${ctxSummaryHtml}</div>
+          <button type="button" class="gqs-pill" data-ctx-rescan>\${t('ctxMenuRescan')}</button>
+        </div>
+      </div>
+
       <div class="gqs-section">
         <div class="gqs-row">
           <div>
@@ -3275,7 +4011,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     panel.querySelectorAll('[data-setting]').forEach(btn => {
       btn.addEventListener('click', () => {
         const key = btn.getAttribute('data-setting');
-        saveSettings({ ...state.settings, [key]: !state.settings[key] });
+        const nextVal = !state.settings[key];
+        saveSettings({ ...state.settings, [key]: nextVal });
+        if (key === 'modelRailEnabled' && nextVal) {
+          void enableNativeContextQuotaIndicator();
+        }
+        if (key === 'contextMenuEnhance' && !nextVal) {
+          closeContextMenu();
+        }
+      });
+    });
+    panel.querySelectorAll('[data-ctx-rescan]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (typeof window.__antigravityXContextAction === 'function') {
+          btn.disabled = true;
+          btn.textContent = t('skillScanning');
+          try { window.__antigravityXContextAction(JSON.stringify({ action: 'refreshApps' })); } catch {}
+          setTimeout(() => {
+            if (btn.isConnected && btn.disabled) {
+              btn.disabled = false;
+              btn.textContent = t('ctxMenuRescan');
+            }
+          }, 2500);
+        }
       });
     });
     panel.querySelectorAll('[data-lang]').forEach(btn => {
@@ -3307,6 +4065,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     panel.querySelectorAll('[data-palette]').forEach(btn => {
       btn.addEventListener('click', () => {
         saveSettings({ ...state.settings, beamPalette: btn.getAttribute('data-palette') });
+      });
+    });
+    panel.querySelectorAll('[data-border-palette]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        saveSettings({ ...state.settings, composerBorderPalette: btn.getAttribute('data-border-palette') });
       });
     });
     panel.querySelectorAll('[data-update-check]').forEach(btn => {
@@ -3457,23 +4220,300 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
-  // --- 输入框流光动画 ---
-  let beamRaf = null;
-  let beamAlpha = 0;
-  let beamPhase = 0;
-  let lastFrameTs = 0;
+  let syncingNativeIndicator = false;
+  let autoIndicatorSyncAttempted = false;
+  function findIndicatorToggle(root) {
+    if (!root) return null;
+    const labelRe = /上下文与配额指示器|context\\s*(?:and|&)?\\s*quota\\s*indicator/i;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest('#' + SETTINGS_PANEL_ID)) continue;
+      if (/^(SCRIPT|STYLE)$/i.test(parent.tagName)) continue;
+      const txt = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || !labelRe.test(txt)) continue;
+      let row = parent;
+      for (let i = 0; i < 6 && row && row !== root; i += 1) {
+        const toggles = Array.from(row.querySelectorAll('[role="switch"], input[type="checkbox"], button[aria-checked]'))
+          .filter(el => {
+            if (el.closest('#' + SETTINGS_PANEL_ID)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 || el.tagName === 'INPUT';
+          });
+        if (toggles.length === 1) return toggles[0];
+        if (toggles.length > 1) break;
+        row = row.parentElement;
+      }
+    }
+    return null;
+  }
 
-  function isAiWorking() {
-    return Boolean(document.querySelector('[data-testid="input-cancel-button"]'));
+  function isNativeToggleOn(el) {
+    if (!el) return false;
+    return el.getAttribute('aria-checked') === 'true'
+      || el.getAttribute('data-state') === 'checked'
+      || el.checked === true;
+  }
+
+  async function enableNativeContextQuotaIndicator() {
+    if (syncingNativeIndicator) return;
+    let sidebar = document.querySelector('[data-testid="settings-sidebar"]');
+    const openedByUs = !sidebar;
+    let contentHost = sidebar ? findContentHost(sidebar) : null;
+    let prevTab = state.settingsTab || 'composer';
+    let wasPluginActive = settingsActive;
+    let prevVisibility = '';
+
+    syncingNativeIndicator = true;
+    try {
+      if (openedByUs) {
+        const settingsBtn = document.querySelector('[data-testid="settings-button"]');
+        if (!settingsBtn) return;
+        document.documentElement.setAttribute('data-agx-silent-settings', 'true');
+        try { settingsBtn.click(); } catch {}
+        const ready = await waitForCondition(() => {
+          const sb = document.querySelector('[data-testid="settings-sidebar"]');
+          const host = sb ? findContentHost(sb) : null;
+          return sb && host ? { sb, host } : null;
+        }, 550, 30);
+        if (!ready) return;
+        sidebar = ready.sb;
+        contentHost = ready.host;
+      } else {
+        if (!contentHost) return;
+        prevVisibility = contentHost.style.visibility;
+        contentHost.style.visibility = 'hidden';
+        deactivatePluginSettingsTab();
+      }
+
+      const appearanceNav = sidebar.querySelector('[data-testid="settings-nav-item-Appearance"]')
+        || Array.from(sidebar.querySelectorAll('button')).find(b =>
+          b.id !== SETTINGS_NAV_ID && /^(外观|appearance)$/i.test((b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim())
+        );
+      if (!appearanceNav) return;
+
+      try { appearanceNav.click(); } catch {}
+      await waitForCondition(() => {
+        const hasOther = Array.from(contentHost.children).some(ch => ch.id !== SETTINGS_PANEL_ID && ch.style.display !== 'none');
+        return hasOther && Boolean(
+          findIndicatorToggle(contentHost) ||
+          Array.from(contentHost.querySelectorAll('button, [role="button"], summary, [aria-expanded]'))
+            .some(el => !el.closest('#' + SETTINGS_PANEL_ID) && /高级设置|advanced/i.test(el.innerText || el.textContent || ''))
+        );
+      }, 500, 30);
+
+      let toggle = findIndicatorToggle(contentHost);
+      if (!toggle) {
+        const advBtn = Array.from(contentHost.querySelectorAll('button, [role="button"], summary, [aria-expanded]'))
+          .find(el => {
+            if (el.closest('#' + SETTINGS_PANEL_ID)) return false;
+            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+            return txt.length > 0 && txt.length < 40 && /高级设置|advanced/i.test(txt);
+          });
+        if (advBtn) {
+          try { advBtn.click(); } catch {}
+          toggle = await waitForCondition(() => findIndicatorToggle(contentHost), 360, 28);
+        }
+      }
+
+      if (!toggle) return;
+      if (!isNativeToggleOn(toggle)) {
+        try { toggle.click(); } catch {}
+        await waitForCondition(() => isNativeToggleOn(toggle), 200, 25);
+      }
+      if (isNativeToggleOn(toggle)) {
+        try { localStorage.setItem(CTX_INDICATOR_SYNCED_KEY, '1'); } catch {}
+      }
+    } finally {
+      if (openedByUs) {
+        const sb = document.querySelector('[data-testid="settings-sidebar"]');
+        if (sb) {
+          const dialog = sb.closest?.('[role="dialog"]');
+          const closeBtn = dialog?.querySelector?.('button[aria-label*="Close" i], button[aria-label*="关闭"], [data-testid*="close" i]');
+          if (closeBtn) {
+            try { closeBtn.click(); } catch {}
+          } else {
+            try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); } catch {}
+          }
+          await waitForCondition(() => !document.querySelector('[data-testid="settings-sidebar"]'), 260, 25);
+        }
+        document.documentElement.removeAttribute('data-agx-silent-settings');
+      } else {
+        if (contentHost) contentHost.style.visibility = prevVisibility;
+        state.settingsTab = prevTab;
+        if (wasPluginActive && document.querySelector('[data-testid="settings-sidebar"]')) {
+          activatePluginSettingsTab();
+        }
+      }
+      syncingNativeIndicator = false;
+    }
+  }
+
+  function maybeSilentSyncContextQuotaIndicator() {
+    const cfg = state.settings;
+    if (!cfg.masterEnabled || !cfg.modelRailEnabled) return;
+    if (autoIndicatorSyncAttempted || syncingNativeIndicator) return;
+    try {
+      if (localStorage.getItem(CTX_INDICATOR_SYNCED_KEY) === '1') return;
+    } catch {}
+    if (!document.querySelector('[data-testid="settings-button"]')) return;
+    if (document.querySelector('[role="dialog"]')) return;
+    const editor = findComposerEditor();
+    if (editor && document.activeElement === editor) return;
+    autoIndicatorSyncAttempted = true;
+    void enableNativeContextQuotaIndicator();
+  }
+
+  // --- 多输入框发现与独立实例管理（兼容主对话框与 /btw 侧边对话） ---
+  let composerIdSeq = 0;
+
+  function ensureComposerId(container) {
+    if (!container) return '';
+    if (!container.dataset.agxComposerId) {
+      container.dataset.agxComposerId = 'c' + (++composerIdSeq);
+    }
+    if (getComputedStyle(container).position === 'static') {
+      container.style.position = 'relative';
+    }
+    return container.dataset.agxComposerId;
+  }
+
+  function findComposerContainers() {
+    const found = [];
+    const isSettingsOverlay = (el) => {
+      const dlg = el.closest?.('[role="dialog"]');
+      return Boolean(dlg && dlg.querySelector?.('[data-testid="settings-sidebar"], #' + SETTINGS_PANEL_ID));
+    };
+    const isVisibleBox = (el) => {
+      if (!el || !el.isConnected || isSettingsOverlay(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 40 && r.height > 24;
+    };
+
+    document.querySelectorAll('[data-testid="agent-input-box"]').forEach((box) => {
+      if (isVisibleBox(box)) found.push(box);
+    });
+
+    document.querySelectorAll('.agy-composer-footer').forEach((footer) => {
+      if (isSettingsOverlay(footer)) return;
+      if (found.some(box => box.contains(footer))) return;
+      let cur = footer.parentElement;
+      for (let i = 0; i < 4 && cur && cur !== document.body; i += 1) {
+        if (found.some(box => box === cur || cur.contains(box))) break;
+        const hasEditor = cur.matches('textarea:not([readonly]), [contenteditable="true"], [role="textbox"]')
+          || Boolean(cur.querySelector('textarea:not([readonly]), [contenteditable="true"], [role="textbox"]'));
+        if (hasEditor && isVisibleBox(cur)) {
+          found.push(cur);
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    });
+
+    const deduped = found.filter(box => !found.some(other => other !== box && box.contains(other)));
+    deduped.forEach(ensureComposerId);
+    return deduped;
   }
 
   function findComposerContainer() {
-    const box = document.querySelector('[data-testid="agent-input-box"]');
-    if (!box) return null;
-    if (getComputedStyle(box).position === 'static') {
-      box.style.position = 'relative';
+    return findComposerContainers()[0] || null;
+  }
+
+  function findComposerById(composerId) {
+    if (!composerId) return null;
+    const boxes = findComposerContainers();
+    return boxes.find(b => b.dataset.agxComposerId === composerId) || null;
+  }
+
+  let lastRouteKey = (location.pathname || '') + (location.search || '');
+  let lastRouteChangedAt = 0;
+
+  function touchRouteState() {
+    const key = (location.pathname || '') + (location.search || '');
+    if (key !== lastRouteKey) {
+      lastRouteKey = key;
+      lastRouteChangedAt = Date.now();
     }
-    return box;
+    return key;
+  }
+
+  function isVisibleCancelBtn(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function hasRawCancelButtonIn(container) {
+    if (!container || !container.isConnected) return false;
+    const inside = container.querySelector('[data-testid="input-cancel-button"]');
+    if (inside && isVisibleCancelBtn(inside)) return true;
+    const p = container.parentElement;
+    if (!p) return false;
+    const siblingComposers = Array.from(p.querySelectorAll('[data-agx-composer-id]')).filter(el => el !== container);
+    if (siblingComposers.length > 0) return false;
+    const composerMarkers = p.querySelectorAll('[data-testid="agent-input-box"], .agy-composer-footer');
+    if (composerMarkers.length > 2) return false;
+    const parentBtn = p.querySelector('[data-testid="input-cancel-button"]');
+    return Boolean(parentBtn && isVisibleCancelBtn(parentBtn));
+  }
+
+  function isAiWorkingIn(container) {
+    if (!container || !container.isConnected) return false;
+    const routeKey = touchRouteState();
+    const st = getBeamState(container);
+    // 切换对话时若 React 复用了同一个输入框节点，立刻清零旧对话残留的流光，避免 1 秒淡出遮挡新对话描边
+    if (st.lastRouteKey && st.lastRouteKey !== routeKey) {
+      st.alpha = 0;
+      st.cancelSeenAt = 0;
+      if (st.confirmTimer) { clearTimeout(st.confirmTimer); st.confirmTimer = null; }
+      const canvas = Array.from(container.children).find(ch => ch.classList?.contains('agx-working-beam'));
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+    st.lastRouteKey = routeKey;
+
+    const rawWorking = hasRawCancelButtonIn(container);
+    if (!rawWorking) {
+      st.cancelSeenAt = 0;
+      if (st.confirmTimer) { clearTimeout(st.confirmTimer); st.confirmTimer = null; }
+      return false;
+    }
+
+    const now = Date.now();
+    // 刚切换对话后的 450ms 内，要求取消按钮稳定存在 >=250ms 才视为真正在运行，过滤切对话加载瞬态闪现
+    if (lastRouteChangedAt && (now - lastRouteChangedAt) < 450) {
+      if (!st.cancelSeenAt) st.cancelSeenAt = now;
+      if ((now - st.cancelSeenAt) < 250) {
+        if (!st.confirmTimer) {
+          st.confirmTimer = setTimeout(() => {
+            st.confirmTimer = null;
+            if (!container.isConnected) return;
+            syncBeam();
+            syncComposerBorderYield(container);
+          }, 260);
+        }
+        return false;
+      }
+    }
+    if (st.confirmTimer) { clearTimeout(st.confirmTimer); st.confirmTimer = null; }
+    return true;
+  }
+
+  // --- 输入框流光动画（多输入框独立状态） ---
+  let beamRaf = null;
+  let lastFrameTs = 0;
+  const beamStates = new WeakMap();
+
+  function getBeamState(container) {
+    let st = beamStates.get(container);
+    if (!st) {
+      st = { alpha: 0, phase: 0, lastRouteKey: touchRouteState(), cancelSeenAt: 0, confirmTimer: null };
+      beamStates.set(container, st);
+    }
+    return st;
   }
 
   function resolveRadius(container) {
@@ -3567,115 +4607,1726 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   function drawBeamFrame(ts) {
     beamRaf = null;
-    const canvas = document.getElementById(BEAM_CANVAS_ID);
-    const container = canvas?.parentElement;
-    if (!canvas || !container) {
-      beamAlpha = 0;
-      return;
-    }
-
     const dt = lastFrameTs ? Math.min(0.05, (ts - lastFrameTs) / 1000) : 0.016;
     lastFrameTs = ts;
 
     const cfg = state.settings;
     const palette = PALETTES.find(p => p.id === cfg.beamPalette) || PALETTES[0];
-    const active = Boolean(cfg.masterEnabled && cfg.beamEnabled && palette.colors.length && isAiWorking());
-    const targetAlpha = active ? 1 : 0;
-    beamAlpha += (targetAlpha - beamAlpha) * Math.min(1, dt * (active ? 6 : 4));
-
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const cw = canvas.clientWidth;
-    const ch = canvas.clientHeight;
-    if (cw <= 0 || ch <= 0) {
-      if (active) beamRaf = requestAnimationFrame(drawBeamFrame);
-      return;
-    }
-    if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
-      canvas.width = Math.round(cw * dpr);
-      canvas.height = Math.round(ch * dpr);
-    }
-
-    const ctx = canvas.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, cw, ch);
-
-    if (beamAlpha < 0.01 && !active) {
-      beamAlpha = 0;
-      lastFrameTs = 0;
-      return;
-    }
-
     const speed = Number.isFinite(cfg.beamSpeed) ? cfg.beamSpeed : 1.0;
-    beamPhase = (beamPhase + dt * 0.25 * speed) % 1;
+    let keepRunning = false;
 
-    const pad = 6;
-    const rw = cw - pad * 2;
-    const rh = ch - pad * 2;
-    const radius = Math.min(resolveRadius(container), rw / 2, rh / 2);
+    document.querySelectorAll('.agx-working-beam').forEach((canvas) => {
+      const container = canvas.parentElement;
+      if (!container || !container.isConnected) {
+        canvas.remove();
+        return;
+      }
+      const st = getBeamState(container);
+      const active = Boolean(cfg.masterEnabled && cfg.beamEnabled && palette.colors.length && isAiWorkingIn(container));
+      const targetAlpha = active ? 1 : 0;
+      st.alpha += (targetAlpha - st.alpha) * Math.min(1, dt * (active ? 6 : 4));
+      syncComposerBorderYield(container, st.alpha);
 
-    ctx.save();
-    ctx.translate(pad, pad);
-    ctx.beginPath();
-    ctx.roundRect(0, 0, rw, rh, radius);
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      if (cw <= 0 || ch <= 0) {
+        if (active) keepRunning = true;
+        return;
+      }
+      if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+        canvas.width = Math.round(cw * dpr);
+        canvas.height = Math.round(ch * dpr);
+      }
 
-    // 外发光晕染层
-    ctx.filter = 'blur(5px)';
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, beamPhase, palette.colors, beamAlpha * 0.55);
-    ctx.stroke();
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cw, ch);
 
-    // 核心平滑流光层
-    ctx.filter = 'none';
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, beamPhase, palette.colors, beamAlpha * 0.95);
-    ctx.stroke();
+      if (st.alpha < 0.01 && !active) {
+        st.alpha = 0;
+        return;
+      }
 
-    ctx.restore();
+      keepRunning = true;
+      st.phase = (st.phase + dt * 0.25 * speed) % 1;
 
-    beamRaf = requestAnimationFrame(drawBeamFrame);
+      const pad = 6;
+      const rw = cw - pad * 2;
+      const rh = ch - pad * 2;
+      const radius = Math.min(resolveRadius(container), rw / 2, rh / 2);
+
+      ctx.save();
+      ctx.translate(pad, pad);
+      ctx.beginPath();
+      ctx.roundRect(0, 0, rw, rh, radius);
+
+      // 外发光晕染层
+      ctx.filter = 'blur(5px)';
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, st.phase, palette.colors, st.alpha * 0.55);
+      ctx.stroke();
+
+      // 核心平滑流光层
+      ctx.filter = 'none';
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = buildUniformBeamGradient(ctx, rw, rh, radius, st.phase, palette.colors, st.alpha * 0.95);
+      ctx.stroke();
+
+      ctx.restore();
+    });
+
+    if (keepRunning) {
+      beamRaf = requestAnimationFrame(drawBeamFrame);
+    } else {
+      lastFrameTs = 0;
+    }
   }
 
   function syncBeam() {
     const cfg = state.settings;
-    const container = findComposerContainer();
-    if (!container) return;
-    let canvas = document.getElementById(BEAM_CANVAS_ID);
     if (!cfg.masterEnabled || !cfg.beamEnabled) {
       if (beamRaf) { cancelAnimationFrame(beamRaf); beamRaf = null; }
-      beamAlpha = 0;
-      canvas?.remove();
+      lastFrameTs = 0;
+      document.querySelectorAll('.agx-working-beam').forEach(el => el.remove());
+      syncComposerBorderYield();
       return;
     }
-    if (!canvas) {
-      canvas = document.createElement('canvas');
-      canvas.id = BEAM_CANVAS_ID;
-      container.appendChild(canvas);
-    } else if (canvas.parentElement !== container) {
-      container.appendChild(canvas);
+    const containers = findComposerContainers();
+    const activeSet = new Set(containers);
+    document.querySelectorAll('.agx-working-beam').forEach(el => {
+      if (!activeSet.has(el.parentElement)) el.remove();
+    });
+
+    let shouldRun = false;
+    for (const container of containers) {
+      const cid = ensureComposerId(container);
+      let canvas = Array.from(container.children).find(ch => ch.classList?.contains('agx-working-beam'));
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.className = 'agx-working-beam';
+        canvas.dataset.agxOwned = 'true';
+        canvas.dataset.agxFor = cid;
+        container.appendChild(canvas);
+      } else {
+        canvas.dataset.agxFor = cid;
+      }
+      const st = getBeamState(container);
+      const workingNow = isAiWorkingIn(container);
+      if (workingNow || st.alpha > 0.01) shouldRun = true;
+      syncComposerBorderYield(container, st.alpha);
     }
 
-    const shouldRun = Boolean(isAiWorking() || beamAlpha > 0.01);
     if (shouldRun && !beamRaf) {
       lastFrameTs = 0;
       beamRaf = requestAnimationFrame(drawBeamFrame);
     }
   }
 
-  // --- 提示词增强：结合项目与会话上下文改写，支持优化中取消、修改后独立还原原文 ---
-  const ENHANCE_MEMORY = { original: '', enhanced: '', path: '' };
-  let enhanceFlashTimer = null;
-  let pendingModelEnhance = null;
+  // --- 独立常驻输入框边框（与思考强度无关，AI 工作流光时自动淡出让位） ---
+  function syncComposerBorderYield(targetContainer = null, alphaHint = null) {
+    const cfg = state.settings;
+    const applyOne = (borderEl) => {
+      const container = borderEl.parentElement;
+      if (!container) return;
+      const working = isAiWorkingIn(container);
+      const alpha = alphaHint !== null && container === targetContainer
+        ? alphaHint
+        : (beamStates.get(container)?.alpha || 0);
+      const shouldYield = Boolean(cfg.beamEnabled && (working || alpha > 0.05));
+      const nextVal = shouldYield ? 'true' : 'false';
+      if (borderEl.dataset.yield !== nextVal) {
+        borderEl.dataset.yield = nextVal;
+      }
+    };
+    if (targetContainer) {
+      const borderEl = Array.from(targetContainer.children).find(ch => ch.classList?.contains('agx-composer-border'));
+      if (borderEl) applyOne(borderEl);
+      return;
+    }
+    document.querySelectorAll('.agx-composer-border').forEach(applyOne);
+  }
+
+  function syncComposerBorder() {
+    const cfg = state.settings;
+    if (!cfg.masterEnabled || !cfg.composerBorderEnabled) {
+      document.querySelectorAll('.agx-composer-border').forEach(el => el.remove());
+      return;
+    }
+    const containers = findComposerContainers();
+    const activeSet = new Set(containers);
+    document.querySelectorAll('.agx-composer-border').forEach(el => {
+      if (!activeSet.has(el.parentElement)) el.remove();
+    });
+    const palette = BORDER_PALETTES.find(p => p.id === cfg.composerBorderPalette) || BORDER_PALETTES[0];
+    const grad = \`linear-gradient(135deg, \${palette.colors.join(', ')})\`;
+    const glowA = hexToRgba(palette.colors[0], 0.34);
+    const glowB = hexToRgba(palette.colors[palette.colors.length - 1], 0.24);
+
+    for (const container of containers) {
+      const cid = ensureComposerId(container);
+      let borderEl = Array.from(container.children).find(ch => ch.classList?.contains('agx-composer-border'));
+      if (!borderEl) {
+        borderEl = document.createElement('div');
+        borderEl.className = 'agx-composer-border';
+        borderEl.dataset.agxOwned = 'true';
+        borderEl.dataset.agxFor = cid;
+        borderEl.setAttribute('aria-hidden', 'true');
+        container.appendChild(borderEl);
+      } else {
+        borderEl.dataset.agxFor = cid;
+      }
+      const radius = resolveRadius(container);
+      borderEl.style.setProperty('--agx-cb-radius', radius + 'px');
+      borderEl.style.setProperty('--agx-cb-grad', grad);
+      borderEl.style.setProperty('--agx-cb-glow-a', glowA);
+      borderEl.style.setProperty('--agx-cb-glow-b', glowB);
+      syncComposerBorderYield(container);
+    }
+  }
+
+  // --- 方案二：模型单层下拉 + 行内思考强度微滑轨（最高档特效仅作用于滑轨、冲击波与微标） ---
+  const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'max'];
+  const EFFORT_META = {
+    off:     { en: 'Off',        zh: '关闭', descZh: '直接生成，无额外思考链路',     descEn: 'Direct response without reasoning' },
+    minimal: { en: 'Minimal',    zh: '极简', descZh: '极低延迟，适合简单查询与补全', descEn: 'Lowest latency for quick queries' },
+    low:     { en: 'Low',        zh: '低',   descZh: '轻量推理，适合常规局部修改',   descEn: 'Light reasoning for routine edits' },
+    medium:  { en: 'Medium',     zh: '中',   descZh: '默认推荐，响应与质量均衡',     descEn: 'Balanced speed and reasoning depth' },
+    high:    { en: 'High',       zh: '高',   descZh: '深度分析，适合复杂排障与重构', descEn: 'Deep analysis for debugging & refactors' },
+    max:     { en: 'Extra High', zh: '极限', descZh: '全功率多步推演，攻克疑难问题', descEn: 'Maximum multi-step reasoning power' }
+  };
+
+  const modelRailStates = new WeakMap();
+  const trackedRailContainers = new Set();
+  let nativeSwitching = false;
+  let modelPopoverOpen = false;
+  let activePopoverTarget = null;
+  let effortPopoverOpen = false;
+  let activeEffortPopoverTarget = null;
+  let nativeCatalog = { families: [], capturedAt: 0, promise: null };
+  let nativeCatalogAutoTried = false;
+  let nativeCatalogTimer = null;
+  let pendingSwitchRequest = null;
+  let activeSwitchTarget = null;
+
+  function getModelRailState(container) {
+    let st = modelRailStates.get(container);
+    if (!st) {
+      st = {
+        observedNativeBtn: null,
+        observer: null,
+        renderKey: '',
+        lastMaxState: null,
+        lastOrchestratorPrimary: '',
+        variants: []
+      };
+      modelRailStates.set(container, st);
+    }
+    trackedRailContainers.add(container);
+    return st;
+  }
+
+  function getLastOrchestratorPrimary(container) {
+    const own = container ? modelRailStates.get(container)?.lastOrchestratorPrimary : '';
+    if (own) return own;
+    for (const c of trackedRailContainers) {
+      const val = modelRailStates.get(c)?.lastOrchestratorPrimary;
+      if (val) return val;
+    }
+    return '';
+  }
+
+  function normalizeEffortToken(raw) {
+    const token = String(raw || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+    if (!token) return null;
+    if (/^(extra[\\s-]*high|x-?high|max(imum)?|highest|极限|极高|超高|最高)$/.test(token)) return 'max';
+    if (/^(high|较高|高)$/.test(token)) return 'high';
+    if (/^(med(ium)?|balanced|中等|适中|均衡|中)$/.test(token)) return 'medium';
+    if (/^(min(imal)?|极简|极低|最低)$/.test(token)) return 'minimal';
+    if (/^(low|较低|低)$/.test(token)) return 'low';
+    if (/^(off|none|disabled|关闭)$/.test(token)) return 'off';
+    return null;
+  }
+
+  function parseModelDisplay(rawText, fallbackId = '') {
+    const clean = String(rawText || '').replace(/\\s+/g, ' ').trim();
+    const effortWords = 'extra[\\\\s-]*high|x-?high|highest|maximum|max|high|medium|med|balanced|minimal|min|low|off|none|disabled|极限|极高|超高|最高|较高|高|中等|适中|均衡|中|极简|极低|最低|较低|低|关闭';
+    const tailRe = new RegExp('(?:\\\\s*[\\\\(（](' + effortWords + ')[\\\\)）]|\\\\s+(' + effortWords + ')(?:\\\\s*[\\\\(（][^\\\\)）]{1,16}[\\\\)）])?)$', 'i');
+    const match = clean.match(tailRe);
+    if (match) {
+      const rawEffort = match[1] || match[2] || '';
+      const effortKey = normalizeEffortToken(rawEffort);
+      const familyName = clean.slice(0, match.index).trim();
+      if (familyName && effortKey) {
+        return { familyName, effortKey, displayName: clean };
+      }
+    }
+    const idMatch = String(fallbackId || '').match(/-(extra-high|x-high|high|medium|minimal|low|off)$/i);
+    const idEffort = idMatch ? normalizeEffortToken(idMatch[1]) : null;
+    return { familyName: clean, effortKey: idEffort, displayName: clean };
+  }
+
+  function modelFamilyIconSvg(familyName, provider) {
+    const lower = String(familyName || '').toLowerCase();
+    if (lower.includes('hydrogen') || lower.includes('flash')) {
+      return '<svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5C13.3 8.1 15.9 10.7 21.5 12C15.9 13.3 13.3 15.9 12 21.5C10.7 15.9 8.1 13.3 2.5 12C8.1 10.7 10.7 8.1 12 2.5Z" fill="#6366f1"/></svg>';
+    }
+    if (lower.includes('gemini') || provider === 'MODEL_PROVIDER_GOOGLE') {
+      return '<svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5C13.3 8.1 15.9 10.7 21.5 12C15.9 13.3 13.3 15.9 12 21.5C10.7 15.9 8.1 13.3 2.5 12C8.1 10.7 10.7 8.1 12 2.5Z" fill="#3b82f6"/></svg>';
+    }
+    if (lower.includes('claude') || lower.includes('opus') || lower.includes('sonnet')) {
+      return '<svg viewBox="0 0 24 24" fill="none"><rect x="3.5" y="3.5" width="17" height="17" rx="5" fill="#d97706" fill-opacity="0.16" stroke="#d97706" stroke-width="1.9"/><path d="M9 16.5L12 7.5L15 16.5M10.1 13.6H13.9" stroke="#d97706" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (lower.includes('gpt') || /^o[134]\\b/i.test(lower)) {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 7.2v9.6M7.8 9.6l8.4 4.8M16.2 9.6l-8.4 4.8"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/></svg>';
+  }
+
+  function stripModelPrefix(name) {
+    return String(name || '').replace(/^orchestrator\\s+/i, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function sortVariants(variants) {
+    return variants.sort((a, b) => {
+      const ia = a.effortKey ? EFFORT_ORDER.indexOf(a.effortKey) : 99;
+      const ib = b.effortKey ? EFFORT_ORDER.indexOf(b.effortKey) : 99;
+      return ia - ib;
+    });
+  }
+
+  // 仅针对指定模型族，从 state.models 补充其可用的思考强度变体（绝不引入原生菜单外的新模型）
+  function enrichVariantsFromStateModels(familyName, existingVariants = []) {
+    const out = existingVariants.map(v => ({ ...v }));
+    const normTarget = stripModelPrefix(familyName);
+    if (!normTarget) return sortVariants(out);
+
+    let matchedProvider = '';
+    for (const item of (Array.isArray(state.models) ? state.models : [])) {
+      const parsed = parseModelDisplay(item.displayName, item.id);
+      if (!parsed.familyName) continue;
+      const normItem = stripModelPrefix(parsed.familyName);
+      if (normItem !== normTarget) continue;
+      if (!matchedProvider && item.provider) matchedProvider = item.provider;
+      if (parsed.effortKey && !out.some(v => v.effortKey === parsed.effortKey)) {
+        out.push({
+          effortKey: parsed.effortKey,
+          displayName: item.displayName,
+          id: item.id,
+          model: item.model
+        });
+      }
+    }
+    return sortVariants(out);
+  }
+
+  function parseOrchestratorInfo(parsed) {
+    const raw = String(parsed?.familyName || '').replace(/\\s+/g, ' ').trim();
+    if (!raw) return { isOrchestrator: false, primaryModel: '' };
+    if (/^orchestrator$/i.test(raw)) return { isOrchestrator: true, primaryModel: '' };
+    const m = raw.match(/^orchestrator(?:\\s+|\\s*\\()(.+?)\\)?$/i);
+    if (m) return { isOrchestrator: true, primaryModel: m[1].trim() };
+    return { isOrchestrator: false, primaryModel: '' };
+  }
+
+  function matchCurrentFamily(families, curParsed) {
+    if (!Array.isArray(families) || !families.length || !curParsed?.familyName) return null;
+    const orch = parseOrchestratorInfo(curParsed);
+    if (orch.isOrchestrator) {
+      const orchRow = families.find(f => /^orchestrator\\b/i.test(f.familyName));
+      if (orchRow) return orchRow;
+    }
+
+    const candidates = families.filter(f => !/^orchestrator\\b/i.test(f.familyName));
+    const curLower = curParsed.familyName.toLowerCase();
+    const curStripped = stripModelPrefix(curParsed.familyName);
+
+    const exact = candidates.find(f => f.key === curLower || stripModelPrefix(f.familyName) === curStripped);
+    if (exact) return exact;
+
+    let best = null;
+    let bestLen = 0;
+    for (const f of candidates) {
+      const fStripped = stripModelPrefix(f.familyName);
+      if (!fStripped) continue;
+      if (curStripped.includes(fStripped) || fStripped.includes(curStripped)) {
+        const len = Math.min(curStripped.length, fStripped.length);
+        if (len > bestLen) {
+          bestLen = len;
+          best = f;
+        }
+      }
+    }
+    return best;
+  }
+
+  function resolveClosestVariant(family, preferEffortKey) {
+    const list = family?.variants || [];
+    if (!list.length) return { effortKey: preferEffortKey || null, displayName: family?.familyName || '' };
+    if (preferEffortKey) {
+      const exact = list.find(v => v.effortKey === preferEffortKey);
+      if (exact) return exact;
+      const targetIdx = EFFORT_ORDER.indexOf(preferEffortKey);
+      if (targetIdx >= 0) {
+        let best = list[0];
+        let bestDist = Infinity;
+        for (const v of list) {
+          const idx = EFFORT_ORDER.indexOf(v.effortKey);
+          const dist = idx >= 0 ? Math.abs(idx - targetIdx) : 99;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = v;
+          }
+        }
+        return best;
+      }
+    }
+    return list.find(v => v.effortKey === 'medium') || list[0];
+  }
+
+  function findNativeModelButton(container) {
+    const footer = container?.querySelector('.agy-composer-footer');
+    if (!footer) return null;
+    const buttons = Array.from(footer.querySelectorAll('button')).filter(btn =>
+      !btn.closest('.agx-model-rail-wrap') &&
+      !btn.classList.contains('agx-enhance-btn') &&
+      !btn.classList.contains('agx-enhance-undo')
+    );
+    const explicit = buttons.find(btn => {
+      const tid = (btn.getAttribute('data-testid') || '').toLowerCase();
+      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      return tid.includes('model') || aria.includes('model');
+    });
+    if (explicit) return explicit;
+    const knownNames = state.models
+      .map(m => parseModelDisplay(m.displayName, m.id).familyName.toLowerCase())
+      .filter(Boolean);
+    return buttons.find(btn => {
+      const txt = (btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!txt || txt.length > 64) return false;
+      if (knownNames.some(name => txt.includes(name))) return true;
+      return /\\b(gemini|claude|gpt|opus|sonnet|hydrogen|neon|o1|o3|o4)\\b/i.test(txt);
+    }) || null;
+  }
+
+  function readNativeModelText(nativeBtn) {
+    if (!nativeBtn) return '';
+    return String(
+      nativeBtn.getAttribute('data-model-label') ||
+      nativeBtn.innerText ||
+      nativeBtn.textContent ||
+      ''
+    ).replace(/\\s+/g, ' ').trim();
+  }
+
+  const popoverHideTimers = { model: null, effort: null };
+
+  function openPopoverWithAnim(pop, anchorBtn, kind) {
+    if (!pop || !anchorBtn) return;
+    if (popoverHideTimers[kind]) {
+      clearTimeout(popoverHideTimers[kind]);
+      popoverHideTimers[kind] = null;
+    }
+    const wasHidden = pop.hidden;
+    if (wasHidden) {
+      pop.dataset.state = 'closed';
+      pop.hidden = false;
+    }
+    const anchorRect = anchorBtn.getBoundingClientRect();
+    const popW = pop.offsetWidth || 240;
+    const popH = pop.offsetHeight || 180;
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, anchorRect.left));
+    const top = Math.max(8, anchorRect.top - popH - 8);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+    // 强制提交初始 closed 样式再切到 open，确保首帧完整触发弹出过渡
+    void pop.offsetWidth;
+    pop.dataset.state = 'open';
+  }
+
+  function hidePopoverWithAnim(pop, kind, isStillOpenFn, immediate = false) {
+    if (popoverHideTimers[kind]) {
+      clearTimeout(popoverHideTimers[kind]);
+      popoverHideTimers[kind] = null;
+    }
+    if (!pop || pop.hidden) return;
+    pop.dataset.state = 'closed';
+    if (immediate || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      pop.hidden = true;
+      return;
+    }
+    popoverHideTimers[kind] = setTimeout(() => {
+      popoverHideTimers[kind] = null;
+      if (!isStillOpenFn() && pop.dataset.state === 'closed') {
+        pop.hidden = true;
+      }
+    }, 160);
+  }
+
+  function closeModelPopover(immediate = false) {
+    modelPopoverOpen = false;
+    activePopoverTarget = null;
+    const pop = document.getElementById(MODEL_POPOVER_ID);
+    hidePopoverWithAnim(pop, 'model', () => modelPopoverOpen, immediate);
+    document.querySelectorAll('.agx-mr-model-btn[data-open="true"]').forEach(modelBtn => {
+      modelBtn.dataset.open = 'false';
+      modelBtn.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function closeEffortPopover(immediate = false) {
+    effortPopoverOpen = false;
+    activeEffortPopoverTarget = null;
+    const pop = document.getElementById(EFFORT_POPOVER_ID);
+    hidePopoverWithAnim(pop, 'effort', () => effortPopoverOpen, immediate);
+    document.querySelectorAll('.agx-mr-effort-btn[data-open="true"]').forEach(effortBtn => {
+      effortBtn.dataset.open = 'false';
+      effortBtn.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function cleanupRailContainer(container) {
+    if (!container) return;
+    const st = modelRailStates.get(container);
+    if (st) {
+      if (st.observer) st.observer.disconnect();
+      if (st.waveRaf) cancelAnimationFrame(st.waveRaf);
+      if (st.waveTimer) clearTimeout(st.waveTimer);
+      st.observer = null;
+      st.waveRaf = 0;
+      st.waveTimer = null;
+      st.observedNativeBtn = null;
+      st.lastMaxState = null;
+      st.renderKey = '';
+      st.variants = [];
+    }
+    trackedRailContainers.delete(container);
+    const cid = container.dataset?.agxComposerId;
+    if (activePopoverTarget?.container === container) closeModelPopover();
+    if (activeEffortPopoverTarget?.container === container) closeEffortPopover();
+    container.querySelectorAll('.agx-model-rail-wrap, .agx-max-thinking-badge, .agx-rail-shockwave').forEach(el => el.remove());
+    if (cid) {
+      document.querySelectorAll('.agx-model-rail-wrap[data-agx-for="' + cid + '"], .agx-max-thinking-badge[data-agx-for="' + cid + '"], .agx-rail-shockwave[data-agx-for="' + cid + '"]').forEach(el => el.remove());
+    }
+    container.querySelectorAll('[data-agx-native-model="hidden"]').forEach(el => el.removeAttribute('data-agx-native-model'));
+  }
+
+  function cleanupModelRail() {
+    closeModelPopover(true);
+    closeEffortPopover(true);
+    if (nativeCatalogTimer) {
+      clearTimeout(nativeCatalogTimer);
+      nativeCatalogTimer = null;
+    }
+    nativeCatalog = { families: [], capturedAt: 0, promise: null };
+    nativeCatalogAutoTried = false;
+    pendingSwitchRequest = null;
+    activeSwitchTarget = null;
+    for (const c of Array.from(trackedRailContainers)) {
+      cleanupRailContainer(c);
+    }
+    document.getElementById(MODEL_POPOVER_ID)?.remove();
+    document.getElementById(EFFORT_POPOVER_ID)?.remove();
+    document.querySelectorAll('.agx-model-rail-wrap, .agx-max-thinking-badge, .agx-rail-shockwave').forEach(el => el.remove());
+    document.querySelectorAll('[data-agx-native-model="hidden"]').forEach(el => {
+      el.removeAttribute('data-agx-native-model');
+    });
+  }
+
+  function effortLevelIconSvg(effortKey, isMax) {
+    const levelMap = { off: 0, minimal: 1, low: 1, medium: 2, high: 3, max: 4 };
+    const lvl = levelMap[effortKey] ?? (isMax ? 4 : 2);
+    const activeFill = isMax ? 'url(#agx-eff-max-g)' : '#2563eb';
+    const dimFill = 'currentColor';
+    const bars = [
+      { x: 1.5, y: 10.5, h: 3.5, on: lvl >= 1 },
+      { x: 5.0, y: 8.0,  h: 6.0, on: lvl >= 2 },
+      { x: 8.5, y: 5.2,  h: 8.8, on: lvl >= 3 },
+      { x: 12.0, y: 2.2, h: 11.8, on: lvl >= 4 }
+    ];
+    const defs = isMax
+      ? '<defs><linearGradient id="agx-eff-max-g" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#6366f1"/><stop offset="55%" stop-color="#ec4899"/><stop offset="100%" stop-color="#f59e0b"/></linearGradient></defs>'
+      : '';
+    return \`<svg viewBox="0 0 16 16" fill="none">\${defs}\${bars.map(b =>
+      \`<rect x="\${b.x}" y="\${b.y}" width="2.4" height="\${b.h}" rx="1.1" fill="\${b.on ? activeFill : dimFill}" opacity="\${b.on ? '1' : '0.22'}"/>\`
+    ).join('')}</svg>\`;
+  }
+
+  // 选中最高档（X-High）时，在输入框背景触发一次粒子点阵涟漪扩散，闪一下干净退场
+  function triggerRailShockwave(container, sourceEl) {
+    if (!container) return;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
+    const wave = Array.from(container.children).find(ch => ch.classList?.contains('agx-rail-shockwave'));
+    if (!wave || wave.tagName !== 'CANVAS') return;
+    const rect = container.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    const st = getModelRailState(container);
+    if (st.waveRaf) {
+      cancelAnimationFrame(st.waveRaf);
+      st.waveRaf = 0;
+    }
+    if (st.waveTimer) {
+      clearTimeout(st.waveTimer);
+      st.waveTimer = null;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = rect.width;
+    const h = rect.height;
+    wave.width = Math.max(1, Math.round(w * dpr));
+    wave.height = Math.max(1, Math.round(h * dpr));
+    const ctx = wave.getContext('2d');
+    if (!ctx) return;
+
+    let ox = Math.min(w * 0.34, 220);
+    let oy = Math.max(18, h - 20);
+    const anchor = sourceEl || container.querySelector('.agx-mr-effort-btn');
+    if (anchor?.getBoundingClientRect) {
+      const ar = anchor.getBoundingClientRect();
+      if (ar.width > 0 && ar.height > 0) {
+        ox = Math.max(8, Math.min(w - 8, ar.left + ar.width / 2 - rect.left));
+        oy = Math.max(8, Math.min(h - 8, ar.top + ar.height / 2 - rect.top));
+      }
+    }
+
+    const maxR = Math.hypot(Math.max(ox, w - ox), Math.max(oy, h - oy)) + 32;
+    const step = 9;
+    const isDark = resolveScheme() === 'dark';
+    const sparks = Array.from({ length: 32 }, (_, i) => ({
+      angle: (Math.PI * 2 * i) / 32 + (Math.random() - 0.5) * 0.22,
+      speed: 0.78 + Math.random() * 0.42,
+      size: 0.7 + Math.random() * 0.95,
+      tone: i % 3
+    }));
+
+    const duration = 820;
+    const start = performance.now();
+    wave.dataset.firing = 'true';
+
+    const finishWave = () => {
+      if (st.waveRaf) {
+        cancelAnimationFrame(st.waveRaf);
+        st.waveRaf = 0;
+      }
+      if (st.waveTimer) {
+        clearTimeout(st.waveTimer);
+        st.waveTimer = null;
+      }
+      if (wave.isConnected) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        wave.dataset.firing = 'false';
+      }
+    };
+
+    st.waveTimer = setTimeout(finishWave, duration + 200);
+
+    const draw = (now) => {
+      if (!wave.isConnected) {
+        finishWave();
+        return;
+      }
+      // rAF 传入的 vsync 时间戳可能早于 performance.now()，需钳制在 [0, 1] 防止负半径抛错
+      const t = Math.max(0, Math.min(1, (now - start) / duration));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      if (t >= 1) {
+        finishWave();
+        return;
+      }
+
+      const ease = 1 - Math.pow(1 - t, 3.2);
+      const radius = Math.max(0, ease * maxR);
+      const band = 46 + 28 * (1 - t);
+      const fade = t < 0.65 ? 1 : Math.pow(1 - (t - 0.65) / 0.35, 1.55);
+      ctx.globalCompositeOperation = isDark ? 'lighter' : 'source-over';
+
+      // 起爆核心闪光晕（前 260ms 瞬间点亮）
+      if (t < 0.32) {
+        const coreAlpha = Math.sin((t / 0.32) * Math.PI) * (isDark ? 0.52 : 0.34);
+        const coreR = 26 + ease * 110;
+        const grad = ctx.createRadialGradient(ox, oy, 0, ox, oy, coreR);
+        grad.addColorStop(0, isDark ? \`rgba(255, 255, 255, \${coreAlpha})\` : \`rgba(168, 85, 247, \${coreAlpha})\`);
+        grad.addColorStop(0.45, \`rgba(168, 85, 247, \${coreAlpha * 0.68})\`);
+        grad.addColorStop(1, 'rgba(99, 102, 241, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // 粒子点阵涟漪主体
+      const minX = Math.max(step * 0.5, Math.floor((ox - radius - band) / step) * step + step * 0.5);
+      const maxX = Math.min(w - step * 0.5, ox + radius + band);
+      const minY = Math.max(step * 0.5, Math.floor((oy - radius - band) / step) * step + step * 0.5);
+      const maxY = Math.min(h - step * 0.5, oy + radius + band);
+
+      for (let y = minY; y <= maxY; y += step) {
+        const dy = y - oy;
+        for (let x = minX; x <= maxX; x += step) {
+          const dist = Math.hypot(x - ox, dy);
+          const delta = dist - radius;
+          if (Math.abs(delta) >= band) continue;
+          const u = delta / band;
+          const energy = Math.pow(Math.cos(u * Math.PI * 0.5), 1.75) * fade;
+          if (energy < 0.04) continue;
+          const dotR = 0.45 + energy * 1.25;
+          let rgb;
+          if (u > 0.22) rgb = isDark ? '129, 140, 248' : '99, 102, 241';
+          else if (u > -0.25) rgb = isDark ? '232, 121, 249' : '168, 85, 247';
+          else rgb = isDark ? '251, 191, 36' : '245, 158, 11';
+
+          ctx.fillStyle = \`rgba(\${rgb}, \${Math.min(1, energy * (isDark ? 0.96 : 0.85))})\`;
+          ctx.beginPath();
+          ctx.arc(x, y, dotR, 0, Math.PI * 2);
+          ctx.fill();
+
+          // 波峰中心高亮点，增强冲击力
+          if (energy > 0.62) {
+            ctx.fillStyle = \`rgba(255, 255, 255, \${(energy - 0.55) * (isDark ? 1.5 : 0.9)})\`;
+            ctx.beginPath();
+            ctx.arc(x, y, dotR * 0.45, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      // 主涟漪光环
+      const ringAlpha = fade * (isDark ? 0.72 : 0.52);
+      ctx.strokeStyle = isDark ? \`rgba(232, 121, 249, \${ringAlpha})\` : \`rgba(139, 92, 246, \${ringAlpha})\`;
+      ctx.lineWidth = 1.2 + 0.9 * (1 - t);
+      ctx.beginPath();
+      ctx.arc(ox, oy, radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 离散迸发微星粒子
+      for (const sp of sparks) {
+        const sr = radius * sp.speed + 8;
+        const sx = ox + Math.cos(sp.angle) * sr;
+        const sy = oy + Math.sin(sp.angle) * sr;
+        if (sx < -4 || sx > w + 4 || sy < -4 || sy > h + 4) continue;
+        const sa = fade * (1 - t * 0.35) * (isDark ? 0.95 : 0.78);
+        const sc = sp.tone === 0 ? '192, 132, 252' : (sp.tone === 1 ? '244, 114, 182' : '251, 191, 36');
+        ctx.fillStyle = \`rgba(\${sc}, \${sa})\`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sp.size * (0.65 + 0.55 * (1 - t)), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      st.waveRaf = requestAnimationFrame(draw);
+    };
+
+    st.waveRaf = requestAnimationFrame(draw);
+  }
+
+  function dispatchPointerSequence(el) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+    try { el.dispatchEvent(new PointerEvent('pointerdown', { ...common, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 })); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', { ...common, buttons: 1 })); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', { ...common, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 })); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', { ...common, buttons: 0 })); } catch {}
+  }
+
+  function dispatchPointerHover(el) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+    try { el.dispatchEvent(new PointerEvent('pointerover', { ...common, pointerId: 1, pointerType: 'mouse' })); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerenter', { ...common, bubbles: false, pointerId: 1, pointerType: 'mouse' })); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mouseover', common)); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mouseenter', { ...common, bubbles: false })); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointermove', { ...common, pointerId: 1, pointerType: 'mouse' })); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mousemove', common)); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointermove', { ...common, clientX: cx + 2, pointerId: 1, pointerType: 'mouse' })); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mousemove', { ...common, clientX: cx + 2 })); } catch {}
+    try { el.focus?.({ preventScroll: true }); } catch {}
+  }
+
+  function dispatchRightArrow(el) {
+    if (!el) return;
+    const opts = { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true, cancelable: true };
+    try { el.dispatchEvent(new KeyboardEvent('keydown', opts)); } catch {}
+    try { el.dispatchEvent(new KeyboardEvent('keyup', opts)); } catch {}
+  }
+
+  function isPluginDom(node) {
+    if (!node || typeof node.closest !== 'function') return false;
+    return Boolean(
+      node.closest('[data-agx-owned="true"]') ||
+      node.closest('#' + MODEL_POPOVER_ID) ||
+      node.closest('#' + EFFORT_POPOVER_ID) ||
+      node.closest('#' + CONTEXT_MENU_ID) ||
+      node.closest('#' + CONTEXT_TOAST_ID) ||
+      node.closest('#' + SETTINGS_PANEL_ID) ||
+      node.closest('#' + WIDGET_ID)
+    );
+  }
+
+  function getNewBodyRoots(beforeChildrenSet) {
+    const roots = [];
+    for (const child of Array.from(document.body.children || [])) {
+      if (isPluginDom(child)) continue;
+      if (!beforeChildrenSet.has(child)) roots.push(child);
+    }
+    return roots;
+  }
+
+  const MENU_CONTAINER_ROLES = new Set(['menu', 'listbox', 'menubar', 'radiogroup', 'group', 'dialog', 'tooltip']);
+  const MENU_ITEM_SELECTOR = '[role="menuitem"], [role="option"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+
+  function collectMenuItems(excludeSet, extraRoots = []) {
+    const rootSet = new Set();
+    document.querySelectorAll('[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-floating-ui-portal], [data-headlessui-portal]')
+      .forEach(box => {
+        if (!isPluginDom(box)) rootSet.add(box);
+      });
+    extraRoots.forEach(box => {
+      if (box && !isPluginDom(box)) rootSet.add(box);
+    });
+
+    const roots = Array.from(rootSet);
+    const candidates = [];
+    let matchedSemantic = false;
+    roots.forEach(box => {
+      const semantic = Array.from(box.querySelectorAll(MENU_ITEM_SELECTOR));
+      if (semantic.length) {
+        matchedSemantic = true;
+        candidates.push(...semantic);
+      }
+    });
+    if (!matchedSemantic) {
+      roots.forEach(box => {
+        candidates.push(...Array.from(box.querySelectorAll('button')));
+      });
+    }
+
+    const raw = [];
+    const seen = new Set();
+    for (const item of candidates) {
+      if (seen.has(item) || isPluginDom(item)) continue;
+      const role = (item.getAttribute('role') || '').toLowerCase();
+      if (MENU_CONTAINER_ROLES.has(role)) continue;
+      if (item.querySelector(MENU_ITEM_SELECTOR)) continue;
+      if (excludeSet && excludeSet.has(item)) continue;
+      const r = item.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const txt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt) continue;
+      seen.add(item);
+      raw.push(item);
+    }
+
+    // 过滤嵌套重复的父容器，只保留最内层实际选项
+    return raw.filter(el => !raw.some(other => other !== el && el.contains(other)));
+  }
+
+  async function waitForCondition(fn, timeoutMs = 420, stepMs = 28) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const res = fn();
+      if (res) return res;
+      await new Promise(r => setTimeout(r, stepMs));
+    }
+    return fn();
+  }
+
+  function hasOpenNativeMenu(nativeBtn) {
+    if (collectMenuItems().length > 0) return true;
+    if (nativeBtn?.getAttribute?.('aria-expanded') === 'true') return true;
+    return Array.from(document.querySelectorAll('[role="menu"]')).some(m => {
+      if (isPluginDom(m)) return false;
+      const r = m.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+  }
+
+  async function openNativeMenu(nativeBtn, beforeItems, beforeBodyChildren) {
+    if (!nativeBtn) return [];
+    // 先仅派发标准 click()，避免 pointerdown + click 双发导致同一触发器“刚开又关”
+    try { nativeBtn.click(); } catch {}
+    let items = await waitForCondition(() => {
+      const list = collectMenuItems(beforeItems, getNewBodyRoots(beforeBodyChildren));
+      return list.length ? list : null;
+    }, 260, 25);
+
+    if ((!items || !items.length) && nativeBtn.getAttribute('aria-expanded') !== 'true') {
+      dispatchPointerSequence(nativeBtn);
+      items = await waitForCondition(() => {
+        const list = collectMenuItems(beforeItems, getNewBodyRoots(beforeBodyChildren));
+        return list.length ? list : null;
+      }, 330, 28);
+    }
+    return items || [];
+  }
+
+  function closeNativeMenu() {
+    const down = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+    const active = document.activeElement;
+    if (active && typeof active.dispatchEvent === 'function') {
+      try { active.dispatchEvent(new KeyboardEvent('keydown', down)); } catch {}
+      try { active.dispatchEvent(new KeyboardEvent('keyup', down)); } catch {}
+    }
+    try { document.dispatchEvent(new KeyboardEvent('keydown', down)); } catch {}
+    try { document.dispatchEvent(new KeyboardEvent('keyup', down)); } catch {}
+    try { window.dispatchEvent(new KeyboardEvent('keydown', down)); } catch {}
+    try { window.dispatchEvent(new KeyboardEvent('keyup', down)); } catch {}
+  }
+
+  async function waitMenuClosed(timeoutMs = 240, nativeBtn = null) {
+    return waitForCondition(() => !hasOpenNativeMenu(nativeBtn), timeoutMs, 24);
+  }
+
+  async function dismissNativeMenu(timeoutMs = 220, nativeBtn = null) {
+    if (!hasOpenNativeMenu(nativeBtn)) return true;
+    closeNativeMenu();
+    if (await waitMenuClosed(Math.min(100, timeoutMs), nativeBtn)) return true;
+    // 部分组件库（如监听外部 pointerdown 的弹层）不响应合成 Escape 时，派发安全外部点击收起
+    const outsideOpts = { bubbles: true, cancelable: true, view: window, clientX: 2, clientY: 2, button: 0 };
+    try { document.body.dispatchEvent(new PointerEvent('pointerdown', { ...outsideOpts, pointerId: 1, pointerType: 'mouse', buttons: 1 })); } catch {}
+    try { document.body.dispatchEvent(new MouseEvent('mousedown', { ...outsideOpts, buttons: 1 })); } catch {}
+    try { document.body.dispatchEvent(new PointerEvent('pointerup', { ...outsideOpts, pointerId: 1, pointerType: 'mouse', buttons: 0 })); } catch {}
+    try { document.body.dispatchEvent(new MouseEvent('mouseup', { ...outsideOpts, buttons: 0 })); } catch {}
+    return waitMenuClosed(timeoutMs, nativeBtn);
+  }
+
+  function extractMenuItemTitle(el) {
+    const raw = String(el?.innerText || el?.textContent || '');
+    const lines = raw.split(/\\r?\\n/).map(s => s.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+    const title = lines[0] || '';
+    if (!title || title.length > 64) return '';
+    if (/^(new|beta|preview|manage models|configure models|模型设置|管理模型|查看用量|用量|配额|view[\\s-]*usage|check[\\s-]*usage|usage|quota)$/i.test(title)) return '';
+    return title;
+  }
+
+  function extractMenuItemSubtitle(el) {
+    const raw = String(el?.innerText || el?.textContent || '');
+    const lines = raw.split(/\\r?\\n/).map(s => s.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+    for (let i = 1; i < lines.length; i += 1) {
+      if (/^(new|beta|preview)$/i.test(lines[i])) continue;
+      if (lines[i].length <= 48) return lines[i];
+    }
+    return '';
+  }
+
+  async function captureNativeMenuCatalog(nativeBtn, force = false) {
+    if (!nativeBtn) return [];
+    if (!force && nativeCatalog.families.length && Date.now() - nativeCatalog.capturedAt < 300000) {
+      return nativeCatalog.families;
+    }
+    if (nativeCatalog.promise) return nativeCatalog.promise;
+    if (nativeSwitching) return nativeCatalog.families;
+
+    nativeCatalog.promise = (async () => {
+      nativeSwitching = true;
+      const captured = [];
+      try {
+        document.documentElement.setAttribute('data-agx-silent-menu', 'true');
+        if (hasOpenNativeMenu(nativeBtn)) {
+          await dismissNativeMenu(240, nativeBtn);
+        }
+        const beforeItems = new Set(collectMenuItems());
+        const beforeBodyChildren = new Set(Array.from(document.body.children || []));
+        const items = await openNativeMenu(nativeBtn, beforeItems, beforeBodyChildren);
+
+        const map = new Map();
+        for (const el of items) {
+          const testId = el.getAttribute('data-testid') || '';
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          if (testId === 'model-selector-view-usage' || role === 'menuitemradio') continue;
+          if (isPureEffortItem(el)) continue;
+          const title = extractMenuItemTitle(el);
+          if (!title) continue;
+          const subtitle = extractMenuItemSubtitle(el);
+          const parsed = parseModelDisplay(title);
+          if (!parsed.familyName) continue;
+          const key = parsed.familyName.toLowerCase();
+          if (!map.has(key)) {
+            map.set(key, {
+              key,
+              familyName: parsed.familyName,
+              rawTitle: title,
+              subtitle,
+              provider: '',
+              variants: []
+            });
+          }
+          const group = map.get(key);
+          if (!group.subtitle && subtitle) group.subtitle = subtitle;
+          if (parsed.effortKey && !group.variants.some(v => v.effortKey === parsed.effortKey)) {
+            group.variants.push({ effortKey: parsed.effortKey, displayName: title });
+          }
+        }
+        for (const group of map.values()) {
+          if (!/^orchestrator\\b/i.test(group.familyName)) {
+            group.variants = enrichVariantsFromStateModels(group.familyName, group.variants);
+          }
+          captured.push(group);
+        }
+        await dismissNativeMenu(220, nativeBtn);
+      } finally {
+        document.documentElement.removeAttribute('data-agx-silent-menu');
+        nativeSwitching = false;
+      }
+
+      if (captured.length > 0) {
+        nativeCatalog = { families: captured, capturedAt: Date.now(), promise: null };
+      } else {
+        nativeCatalog.promise = null;
+      }
+      return nativeCatalog.families;
+    })();
+
+    return nativeCatalog.promise;
+  }
+
+  function matchEffortLine(str, effortKey) {
+    const clean = String(str || '').replace(/\\s+/g, ' ').trim();
+    if (!clean || !effortKey) return false;
+    const maxRe = /\\b(extra[\\s-]*high|x-?high|max(imum)?|highest)\\b|极限|极高|超高|最高/i;
+    if (effortKey === 'max') return maxRe.test(clean);
+    if (effortKey === 'high') {
+      if (maxRe.test(clean)) return false;
+      return /\\bhigh\\b|(^|[\\s\\(（·:,，])(较高|高)($|[\\s\\(（\\)）·:,，])/i.test(clean);
+    }
+    if (effortKey === 'medium') return /\\b(medium|med|balanced)\\b|(^|[\\s\\(（·:,，])(中等|适中|均衡|中)($|[\\s\\(（\\)）·:,，])/i.test(clean);
+    if (effortKey === 'minimal') return /\\b(minimal|min)\\b|极简|极低|最低/i.test(clean);
+    if (effortKey === 'low') return /\\blow\\b|(^|[\\s\\(（·:,，])(较低|低)($|[\\s\\(（\\)）·:,，])/i.test(clean);
+    if (effortKey === 'off') return /\\b(off|none|disabled)\\b|关闭/i.test(clean);
+    return false;
+  }
+
+  function matchesEffortText(text, effortKey) {
+    if (!effortKey) return false;
+    const raw = String(text || '');
+    const lines = raw.split(/\\r?\\n/).map(s => s.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+    const firstLine = lines[0] || '';
+    if (firstLine) {
+      if (matchEffortLine(firstLine, effortKey)) return true;
+      // 第一行若已明确属于其他思考档位，则不再回退整段副标题，防止误判说明文本
+      if (EFFORT_ORDER.some(k => k !== effortKey && matchEffortLine(firstLine, k))) return false;
+    }
+    const clean = raw.replace(/\\s+/g, ' ').trim();
+    return matchEffortLine(clean, effortKey);
+  }
+
+  function isPureEffortItem(el) {
+    const testId = el?.getAttribute?.('data-testid') || '';
+    if (
+      testId === 'model-selector-effort-group-row' ||
+      testId === 'model-selector-orchestrator' ||
+      testId === 'orchestrator-picker-row' ||
+      testId === 'model-selector-view-usage'
+    ) {
+      return false;
+    }
+    const raw = String(el?.innerText || el?.textContent || '');
+    const firstLine = raw.split(/\\r?\\n/).map(s => s.replace(/\\s+/g, ' ').trim()).filter(Boolean)[0] || '';
+    if (!firstLine) return false;
+    if (/\\b(gemini|claude|gpt|opus|sonnet|hydrogen|neon|carbon|argon|orchestrator|o[134])\\b/i.test(firstLine)) {
+      return false;
+    }
+    const headToken = firstLine.split(/[\\(（·:\\-]/)[0].trim();
+    if (normalizeEffortToken(headToken) !== null) return true;
+    return EFFORT_ORDER.some(k => matchEffortLine(firstLine, k));
+  }
+
+  function matchesFamilyText(text, familyName) {
+    const clean = stripModelPrefix(text);
+    const target = stripModelPrefix(familyName);
+    return Boolean(clean && target && (clean.includes(target) || target.includes(clean)));
+  }
+
+  function isSameModelTarget(curParsed, target) {
+    if (!curParsed || !target?.familyName) return false;
+    const curOrch = parseOrchestratorInfo(curParsed);
+    if (curOrch.isOrchestrator !== Boolean(target.isOrchestrator)) return false;
+    if (target.isOrchestrator) {
+      if (target.primaryModel && curOrch.primaryModel && !matchesFamilyText(curOrch.primaryModel, target.primaryModel)) {
+        return false;
+      }
+      return !target.effortKey || curParsed.effortKey === target.effortKey;
+    }
+    return matchesFamilyText(curParsed.familyName, target.familyName) &&
+      (!target.effortKey || curParsed.effortKey === target.effortKey);
+  }
+
+  function flashModelFallbackToast(anchorEl) {
+    const tip = document.createElement('div');
+    tip.textContent = t('modelRailFallback');
+    const r = anchorEl?.getBoundingClientRect?.() || { left: 24, top: window.innerHeight - 60 };
+    tip.style.cssText = 'position:fixed;z-index:2147483150;padding:5px 10px;border-radius:8px;font-size:11.5px;pointer-events:none;background:var(--popover,#1f2430);color:var(--foreground,#fff);border:1px solid var(--border,rgba(128,128,128,.3));box-shadow:0 8px 20px rgba(0,0,0,.28);';
+    tip.style.left = Math.max(12, Math.round(r.left)) + 'px';
+    tip.style.top = Math.max(12, Math.round(r.top - 34)) + 'px';
+    document.body.appendChild(tip);
+    setTimeout(() => tip.remove(), 2200);
+  }
+
+  async function driveNativeModelSwitch(nativeBtn, target) {
+    if (!nativeBtn || !target?.familyName) return;
+    if (nativeSwitching) {
+      pendingSwitchRequest = { nativeBtn, target };
+      return;
+    }
+    const curParsed = parseModelDisplay(readNativeModelText(nativeBtn));
+    if (isSameModelTarget(curParsed, target)) return;
+
+    const isSwitchMatched = () => {
+      const p = parseModelDisplay(readNativeModelText(nativeBtn));
+      if (target.isOrchestrator && !target.effortKey) return parseOrchestratorInfo(p).isOrchestrator;
+      const pOrch = parseOrchestratorInfo(p);
+      if (pOrch.isOrchestrator !== Boolean(target.isOrchestrator)) return false;
+      const nameOk = matchesFamilyText(p.familyName, target.familyName)
+        || (target.primaryModel && matchesFamilyText(p.familyName, target.primaryModel));
+      return nameOk && (!target.effortKey || p.effortKey === target.effortKey);
+    };
+
+    const attemptSwitch = async () => {
+      let switched = false;
+      // 清理上次切换遗留的退场动画/未卸载菜单，防止干扰本次元素快照
+      if (hasOpenNativeMenu(nativeBtn)) {
+        await dismissNativeMenu(240, nativeBtn);
+      }
+      const beforeItems = new Set(collectMenuItems());
+      const beforeBodyChildren = new Set(Array.from(document.body.children || []));
+      const firstLevel = await openNativeMenu(nativeBtn, beforeItems, beforeBodyChildren);
+      const level1Set = new Set([...beforeItems, ...firstLevel]);
+
+      const findEffortCandidate = (excludeSet) => {
+        const radios = Array.from(document.querySelectorAll('[role="menuitemradio"]')).filter(el => {
+          if (isPluginDom(el)) return false;
+          if (excludeSet && excludeSet.has(el)) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        const radioHit = radios.find(el => matchesEffortText(el.innerText || el.textContent || '', target.effortKey));
+        if (radioHit) return radioHit;
+
+        const extraRoots = getNewBodyRoots(beforeBodyChildren);
+        return collectMenuItems(excludeSet, extraRoots)
+          .find(el => isPureEffortItem(el) && matchesEffortText(el.innerText || el.textContent || '', target.effortKey)) || null;
+      };
+
+      const triggerEffortItem = async (el) => {
+        if (!el) return false;
+        const prevTxt = readNativeModelText(nativeBtn);
+        try { el.click(); } catch {}
+        const changed = await waitForCondition(() => {
+          const curTxt = readNativeModelText(nativeBtn);
+          return curTxt !== prevTxt || !hasOpenNativeMenu(nativeBtn);
+        }, 110, 22);
+        if (!changed) {
+          dispatchPointerSequence(el);
+        }
+        return true;
+      };
+
+      const pickEffortInSubmenu = async (rowEl, baseExcludeSet) => {
+        if (!rowEl) return false;
+        dispatchPointerHover(rowEl);
+        let subEffortItem = await waitForCondition(() => findEffortCandidate(baseExcludeSet), 340, 22);
+
+        if (!subEffortItem && rowEl.getAttribute('aria-expanded') !== 'true') {
+          dispatchRightArrow(rowEl);
+          subEffortItem = await waitForCondition(() => findEffortCandidate(baseExcludeSet), 160, 22);
+        }
+
+        if (!subEffortItem && rowEl.getAttribute('aria-expanded') !== 'true') {
+          try { rowEl.click(); } catch {}
+          subEffortItem = await waitForCondition(() => findEffortCandidate(baseExcludeSet), 240, 24);
+        }
+
+        if (subEffortItem) {
+          return triggerEffortItem(subEffortItem);
+        }
+        return false;
+      };
+
+      const modelRows = firstLevel.filter(el =>
+        !isPureEffortItem(el) &&
+        el.getAttribute('data-testid') !== 'model-selector-view-usage'
+      );
+
+      if (firstLevel.length) {
+        const rawNorm = String(target.rawTitle || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const findOrchRow = () =>
+          modelRows.find(el => el.getAttribute('data-testid') === 'model-selector-orchestrator') ||
+          (rawNorm && modelRows.find(el => extractMenuItemTitle(el).toLowerCase() === rawNorm)) ||
+          modelRows.find(el => /^orchestrator\\b/i.test((extractMenuItemTitle(el) || el.innerText || '').trim()));
+
+        if (target.isOrchestrator && !target.effortKey) {
+          const orchRow = findOrchRow();
+          if (orchRow) {
+            try { orchRow.click(); } catch {}
+            switched = true;
+          }
+        } else if (target.isOrchestrator && target.effortKey) {
+          // Base UI 中 Orchestrator 切换思考档位为 3 级菜单：Orchestrator 行 -> 主模型行 -> radio 档位
+          const orchRow = findOrchRow();
+          if (orchRow) {
+            const findOrchPickerRows = () => {
+              const explicit = Array.from(document.querySelectorAll('[data-testid="orchestrator-picker-row"]')).filter(el => {
+                if (isPluginDom(el) || level1Set.has(el)) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              });
+              if (explicit.length) return explicit;
+              const extraRoots = getNewBodyRoots(beforeBodyChildren);
+              return collectMenuItems(level1Set, extraRoots).filter(el =>
+                !isPureEffortItem(el) &&
+                el.getAttribute('role') !== 'menuitemradio' &&
+                el.getAttribute('data-testid') !== 'model-selector-view-usage'
+              );
+            };
+
+            dispatchPointerHover(orchRow);
+            let pickerRows = await waitForCondition(() => {
+              const list = findOrchPickerRows();
+              return list.length ? list : null;
+            }, 340, 22);
+
+            if ((!pickerRows || !pickerRows.length) && orchRow.getAttribute('aria-expanded') !== 'true') {
+              dispatchRightArrow(orchRow);
+              pickerRows = await waitForCondition(() => {
+                const list = findOrchPickerRows();
+                return list.length ? list : null;
+              }, 160, 22);
+            }
+
+            if (pickerRows && pickerRows.length) {
+              const primaryName = target.primaryModel || getLastOrchestratorPrimary(nativeBtn.closest?.('[data-agx-composer-id]')) || '';
+              const pickerRow = (primaryName && pickerRows.find(el =>
+                matchesFamilyText(extractMenuItemTitle(el) || el.innerText || el.textContent || '', primaryName)
+              )) || pickerRows[0];
+              const level2Set = new Set([...level1Set, ...pickerRows]);
+              switched = await pickEffortInSubmenu(pickerRow, level2Set);
+            }
+          }
+        } else {
+          const normalRows = modelRows.filter(el =>
+            el.getAttribute('data-testid') !== 'model-selector-orchestrator' &&
+            !/^orchestrator\\b/i.test((extractMenuItemTitle(el) || el.innerText || '').trim())
+          );
+          const direct = normalRows.find(el => {
+            if (el.getAttribute('aria-haspopup') === 'menu') return false;
+            if (el.getAttribute('data-testid') === 'model-selector-effort-group-row') return false;
+            const title = extractMenuItemTitle(el);
+            const txt = title || (el.innerText || el.textContent || '');
+            if (!matchesFamilyText(txt, target.familyName)) return false;
+            if (!target.effortKey) return true;
+            return matchesEffortText(txt, target.effortKey);
+          });
+          if (direct) {
+            try { direct.click(); } catch {}
+            switched = true;
+          } else {
+            const familyRow = (rawNorm && normalRows.find(el => extractMenuItemTitle(el).toLowerCase() === rawNorm))
+              || normalRows.find(el => matchesFamilyText(extractMenuItemTitle(el) || el.innerText || el.textContent || '', target.familyName));
+            if (familyRow) {
+              switched = await pickEffortInSubmenu(familyRow, level1Set);
+            }
+          }
+        }
+      }
+
+      if (switched) {
+        await waitForCondition(isSwitchMatched, 360, 25);
+        const closed = await waitMenuClosed(180, nativeBtn);
+        if (!closed) {
+          await dismissNativeMenu(220, nativeBtn);
+        }
+      } else {
+        await dismissNativeMenu(220, nativeBtn);
+      }
+      return isSwitchMatched();
+    };
+
+    nativeSwitching = true;
+    activeSwitchTarget = target;
+    let ok = false;
+    try {
+      document.documentElement.setAttribute('data-agx-silent-menu', 'true');
+      ok = await attemptSwitch();
+      if (!ok && !pendingSwitchRequest) {
+        await dismissNativeMenu(240, nativeBtn);
+        ok = await attemptSwitch();
+      }
+    } finally {
+      document.documentElement.removeAttribute('data-agx-silent-menu');
+      nativeSwitching = false;
+      activeSwitchTarget = null;
+    }
+
+    const nextQueued = pendingSwitchRequest;
+    pendingSwitchRequest = null;
+    if (!ok && !nextQueued) {
+      const wrapAnchor = nativeBtn.parentElement?.querySelector('.agx-model-rail-wrap') || nativeBtn;
+      flashModelFallbackToast(wrapAnchor);
+      try { nativeBtn.click(); } catch {}
+    }
+    if (!nextQueued) {
+      syncModelRail();
+    } else {
+      void driveNativeModelSwitch(nextQueued.nativeBtn, nextQueued.target);
+    }
+  }
+
+  function renderModelPopover(anchorBtn, families, curFamilyKey, targetCtx) {
+    activePopoverTarget = targetCtx || null;
+    let pop = document.getElementById(MODEL_POPOVER_ID);
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = MODEL_POPOVER_ID;
+      pop.setAttribute('role', 'listbox');
+      document.body.appendChild(pop);
+      pop.addEventListener('click', (e) => {
+        const item = e.target.closest?.('[data-agx-pick-family]');
+        if (!item) return;
+        e.stopPropagation();
+        const key = item.getAttribute('data-agx-pick-family');
+        const targetCtxNow = activePopoverTarget;
+        const container = targetCtxNow?.container || findComposerContainer();
+        const nativeBtn = (targetCtxNow?.nativeBtn && targetCtxNow.nativeBtn.isConnected)
+          ? targetCtxNow.nativeBtn
+          : (container ? findNativeModelButton(container) : null);
+        const curParsed = nativeBtn ? parseModelDisplay(readNativeModelText(nativeBtn)) : null;
+        const picked = nativeCatalog.families.find(f => f.key === key);
+        closeModelPopover();
+        if (picked && nativeBtn) {
+          const isOrch = /^orchestrator\\b/i.test(picked.familyName);
+          if (isOrch && !picked.variants.length) {
+            void driveNativeModelSwitch(nativeBtn, {
+              familyName: picked.familyName,
+              rawTitle: picked.rawTitle,
+              effortKey: null,
+              isOrchestrator: true
+            });
+          } else {
+            const v = resolveClosestVariant(picked, curParsed?.effortKey || null);
+            void driveNativeModelSwitch(nativeBtn, {
+              familyName: picked.familyName,
+              rawTitle: picked.rawTitle,
+              effortKey: v.effortKey,
+              displayName: v.displayName,
+              isOrchestrator: isOrch
+            });
+          }
+        }
+      });
+    }
+
+    const checkSvg = '<svg class="agx-mp-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+    const orchPrimaryFallback = getLastOrchestratorPrimary(targetCtx?.container);
+    pop.innerHTML = \`<div class="agx-mp-head"><span>\${escapeHtml(t('modelPickerTitle'))}</span></div>\` +
+      families.map((f, idx) => {
+        const selected = f.key === curFamilyKey;
+        const isOrch = /^orchestrator\\b/i.test(f.familyName);
+        const subEfforts = f.variants.map(v => v.effortKey ? (EFFORT_META[v.effortKey]?.en || v.effortKey) : '').filter(Boolean);
+        const orchPrimary = isOrch ? (orchPrimaryFallback || f.subtitle) : '';
+        const subText = orchPrimary
+          ? \`\${t('orchestratorPrimaryPrefix')} · \${orchPrimary}\`
+          : (subEfforts.length ? subEfforts.join(' · ') : (f.subtitle || ''));
+        const staggerIdx = Math.min(6, families.length - 1 - idx);
+        return \`<button type="button" class="agx-mp-item" style="--agx-mp-i:\${staggerIdx}" data-agx-pick-family="\${escapeHtml(f.key)}" data-selected="\${selected ? 'true' : 'false'}" role="option" aria-selected="\${selected ? 'true' : 'false'}">
+          <span class="agx-mp-icon">\${modelFamilyIconSvg(isOrch && orchPrimary ? orchPrimary : f.familyName, f.provider)}</span>
+          <span class="agx-mp-main">
+            <span class="agx-mp-title">\${escapeHtml(f.familyName)}</span>
+            \${subText ? \`<span class="agx-mp-sub">\${escapeHtml(subText)}</span>\` : ''}
+          </span>
+          \${checkSvg}
+        </button>\`;
+      }).join('');
+
+    openPopoverWithAnim(pop, anchorBtn, 'model');
+  }
+
+  function renderEffortPopover(anchorBtn, variants, curEffortKey, targetCtx) {
+    activeEffortPopoverTarget = targetCtx || null;
+    let pop = document.getElementById(EFFORT_POPOVER_ID);
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = EFFORT_POPOVER_ID;
+      pop.setAttribute('role', 'listbox');
+      document.body.appendChild(pop);
+      pop.addEventListener('click', (e) => {
+        const item = e.target.closest?.('[data-agx-pick-effort]');
+        if (!item) return;
+        e.stopPropagation();
+        const effortKey = item.getAttribute('data-agx-pick-effort');
+        const targetCtxNow = activeEffortPopoverTarget;
+        const container = targetCtxNow?.container || findComposerContainer();
+        const nativeBtn = (targetCtxNow?.nativeBtn && targetCtxNow.nativeBtn.isConnected)
+          ? targetCtxNow.nativeBtn
+          : (container ? findNativeModelButton(container) : null);
+        const anchor = (targetCtxNow?.anchorBtn && targetCtxNow.anchorBtn.isConnected)
+          ? targetCtxNow.anchorBtn
+          : container?.querySelector('.agx-mr-effort-btn');
+        closeEffortPopover();
+        if (!nativeBtn || !effortKey || !container) return;
+        const cp = parseModelDisplay(readNativeModelText(nativeBtn));
+        if (!cp) return;
+
+        const ownedSt = getModelRailState(container);
+        const list = ownedSt.variants || [];
+        const isLast = list.length > 0 && list[list.length - 1]?.effortKey === effortKey;
+        if (anchor) {
+          const em = EFFORT_META[effortKey] || { en: effortKey };
+          anchor.dataset.effort = effortKey;
+          anchor.dataset.max = isLast ? 'true' : 'false';
+          const labelEl = anchor.querySelector('.agx-mr-effort-label');
+          if (labelEl) labelEl.dataset.label = em.en;
+          if (isLast && ownedSt.lastMaxState !== true) triggerRailShockwave(container, anchor);
+          ownedSt.lastMaxState = isLast;
+        }
+
+        const activeTarget = pendingSwitchRequest?.nativeBtn === nativeBtn
+          ? pendingSwitchRequest.target
+          : (nativeSwitching ? activeSwitchTarget : null);
+        const matched = matchCurrentFamily(nativeCatalog.families, cp);
+        const curOrch = parseOrchestratorInfo(cp);
+        const pModel = curOrch.primaryModel || ownedSt.lastOrchestratorPrimary || matched?.subtitle || '';
+        void driveNativeModelSwitch(nativeBtn, activeTarget ? {
+          ...activeTarget,
+          effortKey
+        } : {
+          familyName: matched?.familyName || cp.familyName,
+          rawTitle: matched?.rawTitle || '',
+          effortKey,
+          isOrchestrator: curOrch.isOrchestrator,
+          primaryModel: pModel
+        });
+      });
+    }
+
+    const lang = resolveLang(state.settings.language);
+    const checkSvg = '<svg class="agx-mp-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+    pop.innerHTML = \`<div class="agx-mp-head"><span>\${escapeHtml(t('effortPickerTitle'))}</span></div>\` +
+      variants.map((v, idx) => {
+        const em = EFFORT_META[v.effortKey] || { en: v.effortKey, zh: v.effortKey, descZh: '', descEn: '' };
+        const selected = v.effortKey === curEffortKey;
+        const isMaxItem = idx === variants.length - 1;
+        const title = lang === 'zh' ? \`\${em.en} · \${em.zh}\` : em.en;
+        const desc = lang === 'zh' ? em.descZh : em.descEn;
+        const staggerIdx = Math.min(6, variants.length - 1 - idx);
+        return \`<button type="button" class="agx-mp-item" style="--agx-mp-i:\${staggerIdx}" data-agx-pick-effort="\${escapeHtml(v.effortKey)}" data-selected="\${selected ? 'true' : 'false'}" data-max="\${isMaxItem ? 'true' : 'false'}" role="option" aria-selected="\${selected ? 'true' : 'false'}">
+          <span class="agx-mp-icon">\${effortLevelIconSvg(v.effortKey, isMaxItem)}</span>
+          <span class="agx-mp-main">
+            <span class="agx-mp-title" data-label="\${escapeHtml(title)}"></span>
+            \${desc ? \`<span class="agx-mp-sub">\${escapeHtml(desc)}</span>\` : ''}
+          </span>
+          \${checkSvg}
+        </button>\`;
+      }).join('');
+
+    openPopoverWithAnim(pop, anchorBtn, 'effort');
+  }
+
+  function syncModelRailFor(container) {
+    const cfg = state.settings;
+    const nativeBtn = findNativeModelButton(container);
+    if (!nativeBtn || !nativeBtn.parentElement) {
+      cleanupRailContainer(container);
+      return;
+    }
+
+    const cid = ensureComposerId(container);
+    const existingWrap = Array.from(nativeBtn.parentElement.children).find(ch =>
+      ch.classList?.contains('agx-model-rail-wrap') && ch.dataset.agxFor === cid
+    ) || nativeBtn.parentElement.querySelector('.agx-model-rail-wrap');
+
+    // 原生菜单切换/目录采集进行中时跳过已挂载容器的重同步，避免 body MutationObserver 触发 ensureMounted 把乐观滑块拉回后再滑一次
+    if ((nativeSwitching || pendingSwitchRequest) && existingWrap) {
+      return;
+    }
+
+    const st = getModelRailState(container);
+
+    if (st.observedNativeBtn !== nativeBtn) {
+      if (st.observer) st.observer.disconnect();
+      st.observedNativeBtn = nativeBtn;
+      st.observer = new MutationObserver(() => {
+        if (!nativeSwitching) syncModelRailFor(container);
+      });
+      st.observer.observe(nativeBtn, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-model-label']
+      });
+    }
+    if (nativeBtn.getAttribute('data-agx-native-model') !== 'hidden') {
+      nativeBtn.setAttribute('data-agx-native-model', 'hidden');
+    }
+
+    if (!nativeCatalog.families.length && !nativeCatalogAutoTried && !nativeCatalogTimer) {
+      nativeCatalogAutoTried = true;
+      nativeCatalogTimer = setTimeout(() => {
+        nativeCatalogTimer = null;
+        const nb = findNativeModelButton(container) || findNativeModelButton(findComposerContainer());
+        if (nb) {
+          void captureNativeMenuCatalog(nb).then(() => {
+            for (const c of trackedRailContainers) {
+              const cst = modelRailStates.get(c);
+              if (cst) cst.renderKey = '';
+            }
+            syncModelRail();
+          });
+        }
+      }, 260);
+    }
+
+    const curParsed = parseModelDisplay(readNativeModelText(nativeBtn));
+    if (!curParsed.familyName) return;
+    const orchInfo = parseOrchestratorInfo(curParsed);
+    if (orchInfo.isOrchestrator && orchInfo.primaryModel) {
+      st.lastOrchestratorPrimary = orchInfo.primaryModel;
+    }
+    const matchedNative = matchCurrentFamily(nativeCatalog.families, curParsed);
+    const orchPrimary = orchInfo.primaryModel || st.lastOrchestratorPrimary || matchedNative?.subtitle || '';
+    const displayFamilyName = orchInfo.isOrchestrator
+      ? (orchPrimary ? ('Orchestrator · ' + orchPrimary) : 'Orchestrator')
+      : (matchedNative?.familyName || curParsed.familyName);
+    const effortLookupName = orchInfo.isOrchestrator ? orchPrimary : displayFamilyName;
+    const variants = (!orchInfo.isOrchestrator && matchedNative?.variants?.length)
+      ? matchedNative.variants
+      : enrichVariantsFromStateModels(effortLookupName, curParsed.effortKey ? [{
+        effortKey: curParsed.effortKey,
+        displayName: curParsed.displayName
+      }] : []);
+    const showRail = variants.length >= 2;
+    st.variants = variants;
+    if (!showRail && activeEffortPopoverTarget?.container === container) {
+      closeEffortPopover();
+    }
+    const curVariantIdx = showRail ? variants.findIndex(v => v.effortKey === curParsed.effortKey) : -1;
+    const isMax = Boolean(showRail && curVariantIdx >= 0 && curVariantIdx === variants.length - 1);
+
+    let wrap = existingWrap;
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.className = 'agx-model-rail-wrap';
+      wrap.dataset.agxOwned = 'true';
+      wrap.dataset.agxFor = cid;
+      wrap.addEventListener('click', async (e) => {
+        const ownedContainer = wrap.closest('[data-agx-composer-id]') || findComposerById(wrap.dataset.agxFor);
+        if (!ownedContainer) return;
+        const ownedSt = getModelRailState(ownedContainer);
+        const nb = findNativeModelButton(ownedContainer);
+
+        const modelBtn = e.target.closest?.('.agx-mr-model-btn');
+        if (modelBtn) {
+          e.stopPropagation();
+          closeEffortPopover();
+          if (modelPopoverOpen && activePopoverTarget?.container === ownedContainer) {
+            closeModelPopover();
+            return;
+          }
+          closeModelPopover();
+          if (!nb) return;
+          const families = await captureNativeMenuCatalog(nb);
+          if (!families.length) {
+            try { nb.click(); } catch {}
+            return;
+          }
+          const cp = parseModelDisplay(readNativeModelText(nb));
+          const matched = matchCurrentFamily(families, cp);
+          modelPopoverOpen = true;
+          modelBtn.dataset.open = 'true';
+          modelBtn.setAttribute('aria-expanded', 'true');
+          renderModelPopover(modelBtn, families, matched ? matched.key : cp.familyName.toLowerCase(), {
+            container: ownedContainer,
+            nativeBtn: nb,
+            anchorBtn: modelBtn
+          });
+          return;
+        }
+        const effortBtn = e.target.closest?.('.agx-mr-effort-btn');
+        if (effortBtn) {
+          e.stopPropagation();
+          closeModelPopover();
+          if (effortPopoverOpen && activeEffortPopoverTarget?.container === ownedContainer) {
+            closeEffortPopover();
+            return;
+          }
+          closeEffortPopover();
+          const list = ownedSt.variants || [];
+          if (!nb || list.length < 2) return;
+          const curEffort = effortBtn.dataset.effort || parseModelDisplay(readNativeModelText(nb))?.effortKey || '';
+          effortPopoverOpen = true;
+          effortBtn.dataset.open = 'true';
+          effortBtn.setAttribute('aria-expanded', 'true');
+          renderEffortPopover(effortBtn, list, curEffort, {
+            container: ownedContainer,
+            nativeBtn: nb,
+            anchorBtn: effortBtn
+          });
+        }
+      });
+    } else {
+      wrap.dataset.agxFor = cid;
+    }
+
+    if (wrap.parentElement !== nativeBtn.parentElement || wrap.previousElementSibling !== nativeBtn) {
+      nativeBtn.parentElement.insertBefore(wrap, nativeBtn.nextSibling);
+    }
+
+    let wave = Array.from(container.children).find(ch => ch.classList?.contains('agx-rail-shockwave'));
+    if (wave && wave.tagName !== 'CANVAS') {
+      wave.remove();
+      wave = null;
+    }
+    if (!wave) {
+      wave = document.createElement('canvas');
+      wave.className = 'agx-rail-shockwave';
+      wave.dataset.agxOwned = 'true';
+      wave.dataset.agxFor = cid;
+      wave.setAttribute('aria-hidden', 'true');
+      container.appendChild(wave);
+    } else {
+      wave.dataset.agxFor = cid;
+    }
+
+    const lang = resolveLang(cfg.language);
+    const isThisPopoverOpen = Boolean(modelPopoverOpen && activePopoverTarget?.container === container);
+    const isThisEffortOpen = Boolean(effortPopoverOpen && activeEffortPopoverTarget?.container === container);
+    const curEffortMeta = curParsed.effortKey ? (EFFORT_META[curParsed.effortKey] || { en: curParsed.effortKey }) : { en: '' };
+    // 仅在模型、档位集合或语言变化时重建 DOM；同模型切思考档位走原地更新
+    const nextKey = [
+      displayFamilyName,
+      st.lastOrchestratorPrimary,
+      variants.map(v => v.effortKey).join(','),
+      lang
+    ].join('|');
+
+    if (st.renderKey !== nextKey || !wrap.firstElementChild) {
+      st.renderKey = nextKey;
+      const iconSvg = modelFamilyIconSvg(orchInfo.isOrchestrator && orchPrimary ? orchPrimary : displayFamilyName, matchedNative?.provider);
+      const chevronSvg = '<svg class="agx-mr-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4.5 6.2L8 9.7l3.5-3.5"/></svg>';
+      const effortBtnHtml = showRail ? \`
+        <button type="button" class="agx-mr-effort-btn" data-effort="\${escapeHtml(curParsed.effortKey || '')}" data-max="\${isMax ? 'true' : 'false'}" data-open="\${isThisEffortOpen ? 'true' : 'false'}" aria-haspopup="listbox" aria-expanded="\${isThisEffortOpen ? 'true' : 'false'}">
+          <span class="agx-mr-effort-label" data-label="\${escapeHtml(curEffortMeta.en)}"></span>
+          \${chevronSvg}
+        </button>
+      \` : '';
+      wrap.innerHTML = \`
+        <button type="button" class="agx-mr-model-btn" data-open="\${isThisPopoverOpen ? 'true' : 'false'}" aria-haspopup="listbox" aria-expanded="\${isThisPopoverOpen ? 'true' : 'false'}">
+          <span class="agx-mr-model-icon">\${iconSvg}</span>
+          <span class="agx-mr-model-name">\${escapeHtml(displayFamilyName)}</span>
+          \${chevronSvg}
+        </button>
+        \${effortBtnHtml}
+      \`;
+      // 首次挂载或切换对话水合窗口内只静默记录最高档状态，不误播扩散动画
+      touchRouteState();
+      const canAutoShock = st.lastMaxState === false && (!lastRouteChangedAt || (Date.now() - lastRouteChangedAt) >= 800);
+      if (isMax && canAutoShock) triggerRailShockwave(container, wrap.querySelector('.agx-mr-effort-btn'));
+      st.lastMaxState = isMax;
+    } else if (showRail) {
+      const effortBtn = wrap.querySelector('.agx-mr-effort-btn');
+      if (effortBtn) {
+        effortBtn.dataset.effort = curParsed.effortKey || '';
+        effortBtn.dataset.max = isMax ? 'true' : 'false';
+        effortBtn.dataset.open = isThisEffortOpen ? 'true' : 'false';
+        effortBtn.setAttribute('aria-expanded', isThisEffortOpen ? 'true' : 'false');
+        const labelEl = effortBtn.querySelector('.agx-mr-effort-label');
+        if (labelEl && labelEl.dataset.label !== curEffortMeta.en) {
+          labelEl.dataset.label = curEffortMeta.en;
+        }
+      }
+      touchRouteState();
+      const canAutoShock = st.lastMaxState === false && (!lastRouteChangedAt || (Date.now() - lastRouteChangedAt) >= 800);
+      if (isMax && canAutoShock) triggerRailShockwave(container, effortBtn);
+      st.lastMaxState = isMax;
+    }
+  }
+
+  function syncModelRail() {
+    const cfg = state.settings;
+    if (!cfg.masterEnabled || !cfg.modelRailEnabled) {
+      cleanupModelRail();
+      return;
+    }
+    const containers = findComposerContainers();
+    if (!containers.length) {
+      cleanupModelRail();
+      return;
+    }
+    const activeSet = new Set(containers);
+    for (const prevContainer of Array.from(trackedRailContainers)) {
+      if (!activeSet.has(prevContainer) || !prevContainer.isConnected) {
+        cleanupRailContainer(prevContainer);
+      }
+    }
+    const activeIds = new Set(containers.map(ensureComposerId));
+    document.querySelectorAll('.agx-model-rail-wrap, .agx-max-thinking-badge, .agx-rail-shockwave').forEach(el => {
+      const cid = el.dataset?.agxFor;
+      if (!cid || !activeIds.has(cid)) el.remove();
+    });
+    for (const container of containers) {
+      syncModelRailFor(container);
+    }
+  }
+
+  // --- 提示词增强：多输入框独立记忆与状态，支持优化中取消、修改后独立还原原文 ---
+  const enhanceStates = new WeakMap();
+  const trackedEnhanceContainers = new Set();
+  const pendingEnhanceByRequestId = new Map();
   let enhanceSeq = 0;
-  let lastEnhancePath = '';
+  let enhancePlaceRaf = null;
+
+  function getEnhanceState(container) {
+    let st = enhanceStates.get(container);
+    if (!st) {
+      st = {
+        btn: null,
+        undoBtn: null,
+        memory: { original: '', enhanced: '', path: '' },
+        flashTimer: null,
+        pendingEnhance: null,
+        pendingModelEnhance: null,
+        lastPath: ''
+      };
+      enhanceStates.set(container, st);
+    }
+    trackedEnhanceContainers.add(container);
+    return st;
+  }
 
   function normalizeForCompare(str) {
     return String(str || '').replace(/\\s+/g, '');
   }
 
-  function clearEnhanceMemory() {
-    ENHANCE_MEMORY.original = '';
-    ENHANCE_MEMORY.enhanced = '';
-    ENHANCE_MEMORY.path = '';
+  function clearEnhanceMemory(st) {
+    if (!st) return;
+    st.memory.original = '';
+    st.memory.enhanced = '';
+    st.memory.path = '';
+  }
+
+  function cleanupEnhancerContainer(container) {
+    if (!container) return;
+    const st = enhanceStates.get(container);
+    if (st) {
+      if (st.flashTimer) clearTimeout(st.flashTimer);
+      st.flashTimer = null;
+      if (st.pendingModelEnhance) {
+        clearTimeout(st.pendingModelEnhance.timer);
+        pendingEnhanceByRequestId.delete(st.pendingModelEnhance.requestId);
+        st.pendingModelEnhance = null;
+      }
+      st.pendingEnhance = null;
+      st.btn?.remove();
+      st.undoBtn?.remove();
+      st.btn = null;
+      st.undoBtn = null;
+    }
+    trackedEnhanceContainers.delete(container);
   }
 
   function getSessionContextIds() {
@@ -3689,10 +6340,18 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   }
 
   // 供 sidecar 在写入输入框前二次确认本次优化未被用户取消
-  window.__antigravityXIsEnhanceActive = (requestId) => Boolean(pendingModelEnhance && pendingModelEnhance.requestId === requestId);
+  window.__antigravityXIsEnhanceActive = (requestId) => {
+    const container = pendingEnhanceByRequestId.get(requestId);
+    const st = container ? enhanceStates.get(container) : null;
+    return Boolean(st?.pendingModelEnhance && st.pendingModelEnhance.requestId === requestId);
+  };
 
-  function findComposerEditor() {
-    const box = document.querySelector('[data-testid="agent-input-box"]');
+  function findComposerEditor(container = null) {
+    let box = container;
+    if (!box) {
+      const activeBox = document.activeElement?.closest?.('[data-agx-composer-id]');
+      box = activeBox || findComposerContainer();
+    }
     if (!box) return null;
     if (box.matches('textarea, [contenteditable="true"], [role="textbox"]')) return box;
     return box.querySelector('textarea:not([readonly]), [contenteditable="true"], [role="textbox"]');
@@ -3743,227 +6402,273 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return t('enhanceAction');
   }
 
-  function computeEnhanceState(currentText) {
+  function computeEnhanceState(st, currentText) {
     const normCur = normalizeForCompare(currentText);
     if (!normCur) return 'idle';
-    if (!ENHANCE_MEMORY.enhanced || !ENHANCE_MEMORY.original) return 'idle';
-    if (normCur === normalizeForCompare(ENHANCE_MEMORY.enhanced)) return 'done';
-    if (normCur === normalizeForCompare(ENHANCE_MEMORY.original)) return 'idle';
+    if (!st?.memory?.enhanced || !st?.memory?.original) return 'idle';
+    if (normCur === normalizeForCompare(st.memory.enhanced)) return 'done';
+    if (normCur === normalizeForCompare(st.memory.original)) return 'idle';
     return 'modified';
   }
 
-  function refreshEnhanceState(btn) {
-    if (!btn) return;
+  function refreshEnhanceState(container, st = null) {
+    const stateObj = st || (container ? enhanceStates.get(container) : null);
+    const btn = stateObj?.btn;
+    if (!container || !stateObj || !btn) return;
     const curPath = location.pathname;
-    if (lastEnhancePath && lastEnhancePath !== curPath) {
-      if (pendingModelEnhance) {
-        clearTimeout(pendingModelEnhance.timer);
-        pendingModelEnhance = null;
+    if (stateObj.lastPath && stateObj.lastPath !== curPath) {
+      if (stateObj.pendingModelEnhance) {
+        clearTimeout(stateObj.pendingModelEnhance.timer);
+        pendingEnhanceByRequestId.delete(stateObj.pendingModelEnhance.requestId);
+        stateObj.pendingModelEnhance = null;
         btn.dataset.loading = 'false';
       }
-      clearEnhanceMemory();
+      clearEnhanceMemory(stateObj);
     }
-    lastEnhancePath = curPath;
+    stateObj.lastPath = curPath;
 
-    const current = getComposerText(findComposerEditor());
+    const current = getComposerText(findComposerEditor(container));
     const trimmed = current.trim();
     btn.dataset.empty = trimmed ? 'false' : 'true';
 
     // 输入框清空（含发送后）或用户手动改回原文时，自动清理历史还原记忆
-    if (!trimmed && ENHANCE_MEMORY.enhanced && !pendingEnhance) {
-      clearEnhanceMemory();
+    if (!trimmed && stateObj.memory.enhanced && !stateObj.pendingEnhance) {
+      clearEnhanceMemory(stateObj);
     }
-    const nextState = computeEnhanceState(current);
-    if (nextState === 'idle' && trimmed && ENHANCE_MEMORY.original && normalizeForCompare(current) === normalizeForCompare(ENHANCE_MEMORY.original) && !pendingEnhance) {
-      clearEnhanceMemory();
+    const nextState = computeEnhanceState(stateObj, current);
+    if (nextState === 'idle' && trimmed && stateObj.memory.original && normalizeForCompare(current) === normalizeForCompare(stateObj.memory.original) && !stateObj.pendingEnhance) {
+      clearEnhanceMemory(stateObj);
     }
     btn.dataset.state = nextState;
 
+    const ENHANCE_SPARKLE_SVG = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M9.2 2.2L10.9 7.1L15.8 8.8L10.9 10.5L9.2 15.4L7.5 10.5L2.6 8.8L7.5 7.1L9.2 2.2Z" fill="currentColor"/><path d="M15.4 11.4L16.2 13.7L18.5 14.5L16.2 15.3L15.4 17.6L14.6 15.3L12.3 14.5L14.6 13.7L15.4 11.4Z" fill="#f59e0b"/></svg>';
+    const ENHANCE_UNDO_SVG = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.5H11.5C14.2 8.5 16 10.3 16 12.7C16 15 14.2 16.5 11.5 16.5H8"/><path d="M7.5 5.5L4.5 8.5L7.5 11.5"/></svg>';
     const icon = btn.querySelector('.agx-enh-icon');
-    if (icon) icon.textContent = nextState === 'done' ? '↺' : '✨';
+    const wantKind = nextState === 'done' ? 'undo' : 'sparkle';
+    if (icon && icon.dataset.kind !== wantKind) {
+      icon.dataset.kind = wantKind;
+      icon.innerHTML = wantKind === 'undo' ? ENHANCE_UNDO_SVG : ENHANCE_SPARKLE_SVG;
+    }
 
-    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    const undoBtn = stateObj.undoBtn;
     if (undoBtn) {
       const showUndo = nextState === 'modified' && btn.dataset.loading !== 'true' && btn.dataset.hidden !== 'true';
       undoBtn.dataset.hidden = showUndo ? 'false' : 'true';
       setEnhanceTip(undoBtn, t('enhanceUndo'));
     }
-    if (!enhanceFlashTimer && btn.dataset.loading !== 'true') {
+    if (!stateObj.flashTimer && btn.dataset.loading !== 'true') {
       setEnhanceTip(btn, enhanceDefaultLabel(btn));
     }
   }
 
-  function flashEnhance(btn, message) {
-    if (!btn) return;
-    if (enhanceFlashTimer) clearTimeout(enhanceFlashTimer);
+  function flashEnhance(st, message) {
+    const btn = st?.btn;
+    if (!st || !btn) return;
+    if (st.flashTimer) clearTimeout(st.flashTimer);
     setEnhanceTip(btn, message);
     btn.dataset.tip = 'true';
-    enhanceFlashTimer = setTimeout(() => {
-      enhanceFlashTimer = null;
+    st.flashTimer = setTimeout(() => {
+      st.flashTimer = null;
       btn.dataset.tip = 'false';
       setEnhanceTip(btn, enhanceDefaultLabel(btn));
     }, 1900);
   }
 
-  function setEnhanceLoading(btn, loading) {
-    if (!btn) return;
+  function setEnhanceLoading(container, st, loading) {
+    const btn = st?.btn;
+    if (!st || !btn) return;
     btn.dataset.loading = loading ? 'true' : 'false';
-    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    const undoBtn = st.undoBtn;
     if (undoBtn && loading) undoBtn.dataset.hidden = 'true';
     if (loading) {
-      if (enhanceFlashTimer) {
-        clearTimeout(enhanceFlashTimer);
-        enhanceFlashTimer = null;
+      if (st.flashTimer) {
+        clearTimeout(st.flashTimer);
+        st.flashTimer = null;
       }
       setEnhanceTip(btn, t('enhanceLoading'));
       btn.dataset.tip = 'true';
     } else {
-      refreshEnhanceState(btn);
-      if (!enhanceFlashTimer) {
+      refreshEnhanceState(container, st);
+      if (!st.flashTimer) {
         btn.dataset.tip = 'false';
         setEnhanceTip(btn, enhanceDefaultLabel(btn));
       }
     }
   }
 
-  function cancelPendingEnhance(btn) {
-    if (!pendingModelEnhance) return;
-    clearTimeout(pendingModelEnhance.timer);
-    pendingModelEnhance = null;
-    setEnhanceLoading(btn, false);
-    flashEnhance(btn, t('enhanceCancelled'));
+  function cancelPendingEnhance(container, st) {
+    if (!st?.pendingModelEnhance) return;
+    clearTimeout(st.pendingModelEnhance.timer);
+    pendingEnhanceByRequestId.delete(st.pendingModelEnhance.requestId);
+    st.pendingModelEnhance = null;
+    setEnhanceLoading(container, st, false);
+    flashEnhance(st, t('enhanceCancelled'));
   }
 
-  let pendingEnhance = null;
+  function resolveComposerForTextResult(composerId) {
+    if (composerId) {
+      const c = findComposerById(composerId);
+      if (c && enhanceStates.get(c)?.pendingEnhance) return c;
+    }
+    for (const c of trackedEnhanceContainers) {
+      if (enhanceStates.get(c)?.pendingEnhance) return c;
+    }
+    return null;
+  }
 
   // 宿主（sidecar）用 CDP 原生输入把文本写进 Lexical 编辑器，结果通过这个回调传回页面
-  window.__antigravityXComposerTextResult = (ok) => {
-    const pending = pendingEnhance;
-    pendingEnhance = null;
-    if (!pending) return;
+  window.__antigravityXComposerTextResult = (ok, composerId = '') => {
+    const container = resolveComposerForTextResult(composerId);
+    const st = container ? enhanceStates.get(container) : null;
+    const pending = st?.pendingEnhance;
+    if (st) st.pendingEnhance = null;
+    if (!container || !st || !pending) return;
     if (!ok) {
-      flashEnhance(pending.btn, t('enhanceFailed'));
+      flashEnhance(st, t('enhanceFailed'));
       return;
     }
     if (pending.restore) {
-      clearEnhanceMemory();
-      refreshEnhanceState(pending.btn);
-      flashEnhance(pending.btn, t('enhanceRestored'));
+      clearEnhanceMemory(st);
+      refreshEnhanceState(container, st);
+      flashEnhance(st, t('enhanceRestored'));
       return;
     }
-    ENHANCE_MEMORY.original = pending.original;
-    ENHANCE_MEMORY.enhanced = pending.text;
-    ENHANCE_MEMORY.path = location.pathname;
-    refreshEnhanceState(pending.btn);
-    flashEnhance(pending.btn, t('enhanceDone'));
+    st.memory.original = pending.original;
+    st.memory.enhanced = pending.text;
+    st.memory.path = location.pathname;
+    refreshEnhanceState(container, st);
+    flashEnhance(st, t('enhanceDone'));
   };
 
   window.__antigravityXEnhanceResult = (res) => {
-    const pending = pendingModelEnhance;
-    if (!pending || !res || (res.requestId && res.requestId !== pending.requestId)) return;
+    if (!res) return;
+    let container = res.requestId ? pendingEnhanceByRequestId.get(res.requestId) : null;
+    if (!container && res.composerId) container = findComposerById(res.composerId);
+    if (!container) {
+      for (const c of trackedEnhanceContainers) {
+        const st = enhanceStates.get(c);
+        if (st?.pendingModelEnhance && (!res.requestId || st.pendingModelEnhance.requestId === res.requestId)) {
+          container = c;
+          break;
+        }
+      }
+    }
+    const st = container ? enhanceStates.get(container) : null;
+    const pending = st?.pendingModelEnhance;
+    if (!pending || (res.requestId && res.requestId !== pending.requestId)) return;
     clearTimeout(pending.timer);
-    pendingModelEnhance = null;
+    pendingEnhanceByRequestId.delete(pending.requestId);
+    st.pendingModelEnhance = null;
     if (!res.ok) {
-      setEnhanceLoading(pending.btn, false);
+      setEnhanceLoading(container, st, false);
       const msgKey = res.reason === 'stale'
         ? 'enhanceStale'
         : (res.reason === 'composer' ? 'enhanceFailed' : 'enhanceModelFailed');
-      flashEnhance(pending.btn, t(msgKey));
+      flashEnhance(st, t(msgKey));
       return;
     }
-    ENHANCE_MEMORY.original = res.original || pending.original;
-    ENHANCE_MEMORY.enhanced = res.enhanced || '';
-    ENHANCE_MEMORY.path = location.pathname;
-    setEnhanceLoading(pending.btn, false);
-    flashEnhance(pending.btn, t('enhanceDone'));
+    st.memory.original = res.original || pending.original;
+    st.memory.enhanced = res.enhanced || '';
+    st.memory.path = location.pathname;
+    setEnhanceLoading(container, st, false);
+    flashEnhance(st, t('enhanceDone'));
   };
 
-  function requestComposerText(text, meta) {
-    if (pendingEnhance) return;
+  function requestComposerText(container, st, text, meta) {
+    if (!container || !st || st.pendingEnhance) return;
+    const composerId = ensureComposerId(container);
     const host = window.__antigravityXSetComposerText;
     if (typeof host === 'function') {
       const entry = { ...meta, text };
-      pendingEnhance = entry;
+      st.pendingEnhance = entry;
       // 宿主异常/会话断开时不能一直挂着 pending，否则后续点击会被静默吞掉
       setTimeout(() => {
-        if (pendingEnhance !== entry) return;
-        pendingEnhance = null;
-        flashEnhance(meta.btn, t('enhanceFailed'));
+        if (st.pendingEnhance !== entry) return;
+        st.pendingEnhance = null;
+        flashEnhance(st, t('enhanceFailed'));
       }, 6000);
       try {
-        host(JSON.stringify({ text }));
+        host(JSON.stringify({ text, composerId }));
         return;
       } catch {}
-      pendingEnhance = null;
+      st.pendingEnhance = null;
     }
     // 宿主不可用时降级直接改 DOM（textarea 有效；Lexical 类编辑器可能被回滚）
-    if (!setComposerText(findComposerEditor(), text)) {
-      flashEnhance(meta.btn, t('enhanceFailed'));
+    if (!setComposerText(findComposerEditor(container), text)) {
+      flashEnhance(st, t('enhanceFailed'));
       return;
     }
-    window.__antigravityXComposerTextResult(true);
+    window.__antigravityXComposerTextResult(true, composerId);
   }
 
-  function restoreOriginalPrompt(btn) {
-    if (pendingModelEnhance || pendingEnhance) return;
-    if (!ENHANCE_MEMORY.original) return;
-    requestComposerText(ENHANCE_MEMORY.original, { btn, restore: true });
+  function restoreOriginalPrompt(container) {
+    const st = container ? enhanceStates.get(container) : null;
+    if (!st || st.pendingModelEnhance || st.pendingEnhance) return;
+    if (!st.memory.original) return;
+    requestComposerText(container, st, st.memory.original, { restore: true });
   }
 
-  function enhanceComposer(btn) {
+  function enhanceComposer(container) {
+    const st = container ? enhanceStates.get(container) : null;
+    const btn = st?.btn;
+    if (!container || !st || !btn) return;
     // 优化中再次点击：取消本次请求，避免干等或误覆写
-    if (pendingModelEnhance || btn?.dataset.loading === 'true') {
-      cancelPendingEnhance(btn);
+    if (st.pendingModelEnhance || btn.dataset.loading === 'true') {
+      cancelPendingEnhance(container, st);
       return;
     }
-    if (pendingEnhance) return;
-    const editor = findComposerEditor();
+    if (st.pendingEnhance) return;
+    const editor = findComposerEditor(container);
     if (!editor) return;
     const current = getComposerText(editor).trim();
     if (!current) {
-      clearEnhanceMemory();
-      refreshEnhanceState(btn);
-      flashEnhance(btn, t('enhanceEmpty'));
+      clearEnhanceMemory(st);
+      refreshEnhanceState(container, st);
+      flashEnhance(st, t('enhanceEmpty'));
       return;
     }
     // 仅当输入框与增强结果完全一致（done 态）时主按钮执行还原；修改后（modified 态）主按钮执行重新增强，还原走独立 ↺ 按钮
-    if (computeEnhanceState(current) === 'done') {
-      restoreOriginalPrompt(btn);
+    if (computeEnhanceState(st, current) === 'done') {
+      restoreOriginalPrompt(container);
       return;
     }
     const host = window.__antigravityXEnhancePrompt;
     if (typeof host !== 'function') {
-      flashEnhance(btn, t('enhanceModelFailed'));
+      flashEnhance(st, t('enhanceModelFailed'));
       return;
     }
     const { conversationId, projectId } = getSessionContextIds();
+    const composerId = ensureComposerId(container);
     const requestId = 'enh-' + Date.now() + '-' + (++enhanceSeq);
     const entry = {
       requestId,
-      btn,
       original: current,
       timer: setTimeout(() => {
-        if (pendingModelEnhance !== entry) return;
-        pendingModelEnhance = null;
-        setEnhanceLoading(btn, false);
-        flashEnhance(btn, t('enhanceModelFailed'));
+        if (st.pendingModelEnhance !== entry) return;
+        pendingEnhanceByRequestId.delete(requestId);
+        st.pendingModelEnhance = null;
+        setEnhanceLoading(container, st, false);
+        flashEnhance(st, t('enhanceModelFailed'));
       }, 38000)
     };
-    pendingModelEnhance = entry;
-    setEnhanceLoading(btn, true);
+    st.pendingModelEnhance = entry;
+    pendingEnhanceByRequestId.set(requestId, container);
+    setEnhanceLoading(container, st, true);
     try {
       host(JSON.stringify({
         requestId,
         text: current,
         modelId: state.settings.enhanceModel || 'auto',
         conversationId,
-        projectId
+        projectId,
+        composerId
       }));
     } catch {
       clearTimeout(entry.timer);
-      pendingModelEnhance = null;
-      setEnhanceLoading(btn, false);
-      flashEnhance(btn, t('enhanceModelFailed'));
+      pendingEnhanceByRequestId.delete(requestId);
+      st.pendingModelEnhance = null;
+      setEnhanceLoading(container, st, false);
+      flashEnhance(st, t('enhanceModelFailed'));
     }
   }
 
@@ -3979,16 +6684,17 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     return footer;
   }
 
-  let enhancePlaceRaf = null;
-  function placeFloatingEnhance(btn, container) {
+  function placeFloatingEnhance(st, container) {
+    const btn = st?.btn;
+    if (!btn || !container) return;
     const rect = container.getBoundingClientRect();
     const width = btn.offsetWidth || 26;
     const height = btn.offsetHeight || 26;
     // 设置弹窗等遮罩打开时藏起来，避免按钮浮在弹窗上
-    const overlayOpen = Boolean(document.querySelector('[role="dialog"]'));
+    const overlayOpen = Boolean(document.querySelector('[data-testid="settings-sidebar"], #' + SETTINGS_PANEL_ID));
     const visible = !overlayOpen && rect.width > 80 && rect.top > height + 8 && rect.top < window.innerHeight;
     btn.dataset.hidden = visible ? 'false' : 'true';
-    const undoBtn = document.getElementById(ENHANCE_UNDO_ID);
+    const undoBtn = st.undoBtn;
     if (!visible) {
       if (undoBtn) undoBtn.dataset.hidden = 'true';
       return;
@@ -4003,7 +6709,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
-  function mountEnhanceButton(btn, undoBtn, container) {
+  function mountEnhanceButton(st, container) {
+    const btn = st?.btn;
+    const undoBtn = st?.undoBtn;
+    if (!btn) return;
     const actions = findComposerActions(container);
     if (actions) {
       btn.dataset.mode = 'inline';
@@ -4031,63 +6740,97 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       undoBtn.dataset.mode = 'floating';
       if (undoBtn.parentElement !== document.body) document.body.appendChild(undoBtn);
     }
-    placeFloatingEnhance(btn, container);
+    placeFloatingEnhance(st, container);
   }
 
   function scheduleEnhancePlace() {
-    const btn = document.getElementById(ENHANCE_BTN_ID);
-    if (!btn || btn.dataset.mode !== 'floating') return;
-    const container = findComposerContainer();
-    if (!container || enhancePlaceRaf) return;
+    const floatingBtns = Array.from(document.querySelectorAll('.agx-enhance-btn[data-mode="floating"]'));
+    if (!floatingBtns.length || enhancePlaceRaf) return;
     enhancePlaceRaf = requestAnimationFrame(() => {
       enhancePlaceRaf = null;
-      placeFloatingEnhance(btn, container);
+      floatingBtns.forEach(btn => {
+        const container = findComposerById(btn.dataset.agxFor);
+        const st = container ? enhanceStates.get(container) : null;
+        if (container && st) placeFloatingEnhance(st, container);
+      });
     });
   }
 
   function syncEnhancer() {
     const cfg = state.settings;
-    const container = findComposerContainer();
-    const existing = document.getElementById(ENHANCE_BTN_ID);
-    const existingUndo = document.getElementById(ENHANCE_UNDO_ID);
-    if (!cfg.masterEnabled || !cfg.enhancePrompt || !container) {
-      existing?.remove();
-      existingUndo?.remove();
+    if (!cfg.masterEnabled || !cfg.enhancePrompt) {
+      for (const c of Array.from(trackedEnhanceContainers)) {
+        cleanupEnhancerContainer(c);
+      }
+      document.querySelectorAll('.agx-enhance-btn, .agx-enhance-undo').forEach(el => el.remove());
       return;
     }
-    let btn = existing;
-    if (!btn) {
-      btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = ENHANCE_BTN_ID;
-      btn.dataset.state = 'idle';
-      btn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">✨</span><span class="agx-enh-spinner" aria-hidden="true"></span><span class="agx-enh-tip" role="tooltip"></span>';
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        enhanceComposer(btn);
-      });
-      setEnhanceTip(btn, t('enhanceAction'));
-      document.body.appendChild(btn);
+    const containers = findComposerContainers();
+    if (!containers.length) {
+      for (const c of Array.from(trackedEnhanceContainers)) {
+        cleanupEnhancerContainer(c);
+      }
+      document.querySelectorAll('.agx-enhance-btn, .agx-enhance-undo').forEach(el => el.remove());
+      return;
     }
-    let undoBtn = existingUndo;
-    if (!undoBtn) {
-      undoBtn = document.createElement('button');
-      undoBtn.type = 'button';
-      undoBtn.id = ENHANCE_UNDO_ID;
-      undoBtn.dataset.hidden = 'true';
-      undoBtn.innerHTML = '<span class="agx-enh-icon" aria-hidden="true">↺</span><span class="agx-enh-tip" role="tooltip"></span>';
-      undoBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        restoreOriginalPrompt(btn);
-      });
-      setEnhanceTip(undoBtn, t('enhanceUndo'));
-      document.body.appendChild(undoBtn);
+
+    const activeSet = new Set(containers);
+    for (const prevContainer of Array.from(trackedEnhanceContainers)) {
+      if (!activeSet.has(prevContainer) || !prevContainer.isConnected) {
+        cleanupEnhancerContainer(prevContainer);
+      }
     }
-    mountEnhanceButton(btn, undoBtn, container);
-    refreshEnhanceState(btn);
-    if (btn.dataset.mode === 'floating') placeFloatingEnhance(btn, container);
+    const activeIds = new Set(containers.map(ensureComposerId));
+    document.querySelectorAll('.agx-enhance-btn, .agx-enhance-undo').forEach(el => {
+      const cid = el.dataset?.agxFor;
+      if (!cid || !activeIds.has(cid)) el.remove();
+    });
+
+    for (const container of containers) {
+      const cid = ensureComposerId(container);
+      const st = getEnhanceState(container);
+      if (!st.btn || !st.btn.isConnected) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'agx-enhance-btn';
+        btn.dataset.agxOwned = 'true';
+        btn.dataset.agxFor = cid;
+        btn.dataset.state = 'idle';
+        btn.innerHTML = '<span class="agx-enh-icon" data-kind="sparkle" aria-hidden="true"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M9.2 2.2L10.9 7.1L15.8 8.8L10.9 10.5L9.2 15.4L7.5 10.5L2.6 8.8L7.5 7.1L9.2 2.2Z" fill="currentColor"/><path d="M15.4 11.4L16.2 13.7L18.5 14.5L16.2 15.3L15.4 17.6L14.6 15.3L12.3 14.5L14.6 13.7L15.4 11.4Z" fill="#f59e0b"/></svg></span><span class="agx-enh-spinner" aria-hidden="true"></span><span class="agx-enh-tip" role="tooltip"></span>';
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const targetBox = btn.closest('[data-agx-composer-id]') || findComposerById(btn.dataset.agxFor);
+          if (targetBox) enhanceComposer(targetBox);
+        });
+        setEnhanceTip(btn, t('enhanceAction'));
+        st.btn = btn;
+      } else {
+        st.btn.dataset.agxFor = cid;
+      }
+      if (!st.undoBtn || !st.undoBtn.isConnected) {
+        const undoBtn = document.createElement('button');
+        undoBtn.type = 'button';
+        undoBtn.className = 'agx-enhance-undo';
+        undoBtn.dataset.agxOwned = 'true';
+        undoBtn.dataset.agxFor = cid;
+        undoBtn.dataset.hidden = 'true';
+        undoBtn.innerHTML = '<span class="agx-enh-icon" data-kind="undo" aria-hidden="true"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.5H11.5C14.2 8.5 16 10.3 16 12.7C16 15 14.2 16.5 11.5 16.5H8"/><path d="M7.5 5.5L4.5 8.5L7.5 11.5"/></svg></span><span class="agx-enh-tip" role="tooltip"></span>';
+        undoBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const targetBox = undoBtn.closest('[data-agx-composer-id]') || findComposerById(undoBtn.dataset.agxFor);
+          if (targetBox) restoreOriginalPrompt(targetBox);
+        });
+        setEnhanceTip(undoBtn, t('enhanceUndo'));
+        st.undoBtn = undoBtn;
+      } else {
+        st.undoBtn.dataset.agxFor = cid;
+      }
+      mountEnhanceButton(st, container);
+      refreshEnhanceState(container, st);
+      if (st.btn.dataset.mode === 'floating') placeFloatingEnhance(st, container);
+    }
   }
 
   // --- 输入框下方的 skill 开关 ---
@@ -4169,6 +6912,30 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
+  function renderAllSkillBars(units) {
+    document.querySelectorAll('.agx-skill-bar').forEach(bar => renderSkillBar(bar, units));
+  }
+
+  function flashAllSkillNotes(text, isError) {
+    const bars = Array.from(document.querySelectorAll('.agx-skill-bar'));
+    if (!bars.length) return;
+    if (skillNoteTimer) clearTimeout(skillNoteTimer);
+    bars.forEach(bar => {
+      let note = bar.querySelector('.agx-skill-note');
+      if (!note) {
+        note = document.createElement('span');
+        note.className = 'agx-skill-note';
+        bar.appendChild(note);
+      }
+      note.textContent = text;
+      note.dataset.error = isError ? 'true' : 'false';
+    });
+    skillNoteTimer = setTimeout(() => {
+      skillNoteTimer = null;
+      document.querySelectorAll('.agx-skill-bar .agx-skill-note').forEach(n => n.remove());
+    }, isError ? 3600 : 1600);
+  }
+
   function toggleSkill(id) {
     const unit = state.skills.units.find(u => u.id === id);
     if (!unit || unit.pending) return;
@@ -4179,7 +6946,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     unit.lastToggleAt = now;
     const host = window.__antigravityXSkills;
     if (typeof host !== 'function') {
-      flashSkillNote(document.getElementById(SKILL_BAR_ID), t('skillFailed'), true);
+      flashAllSkillNotes(t('skillFailed'), true);
       return;
     }
     // 乐观更新：搬目录是毫秒级操作，原地更新开关状态让滑块平滑过渡
@@ -4189,7 +6956,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     unit.pending = true;
     unit.pendingReqId = reqId;
     state.skills.error = '';
-    renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+    renderAllSkillBars(skillUnitsToShow());
     syncSkillSettingsUI();
     setTimeout(() => {
       const cur = state.skills.units.find(u => u.id === id);
@@ -4197,8 +6964,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       cur.pending = false;
       cur.enabled = prevEnabled;
       state.skills.error = t('skillFailed');
-      flashSkillNote(document.getElementById(SKILL_BAR_ID), t('skillFailed'), true);
-      renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+      flashAllSkillNotes(t('skillFailed'), true);
+      renderAllSkillBars(skillUnitsToShow());
       syncSkillSettingsUI();
     }, 8000);
     try {
@@ -4212,7 +6979,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       unit.enabled = prevEnabled;
       unit.pending = false;
       state.skills.error = t('skillFailed');
-      renderSkillBar(document.getElementById(SKILL_BAR_ID), skillUnitsToShow());
+      renderAllSkillBars(skillUnitsToShow());
       syncSkillSettingsUI();
     }
   }
@@ -4235,42 +7002,53 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   }
 
   function syncSkillBar() {
-    const container = findComposerContainer();
+    const containers = findComposerContainers();
     const units = skillUnitsToShow();
-    const existing = document.getElementById(SKILL_BAR_ID);
-    if (!container || !units.length) {
-      existing?.remove();
-      if (container) requestSkills(false);
+    if (!containers.length || !units.length) {
+      document.querySelectorAll('.agx-skill-bar').forEach(el => el.remove());
+      if (containers.length) requestSkills(false);
       return;
     }
-    let bar = existing;
-    if (!bar) {
-      bar = document.createElement('div');
-      bar.id = SKILL_BAR_ID;
-      bar.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const chip = e.target.closest?.('.agx-skill-chip');
-        if (chip) {
-          e.preventDefault();
-          toggleSkill(chip.dataset.skill);
-          return;
-        }
-        if (e.target.closest?.('.agx-skill-gear')) {
-          e.preventDefault();
-          state.settingsTab = 'composer';
-          openPluginSettings();
-        }
-      });
-    }
-    renderSkillBar(bar, units);
-    const host = container.parentElement || container;
-    // 输入框父级如果是横向 flex，开关条要独占一行，否则会被挤成一根细条
-    const parentStyle = getComputedStyle(host);
-    bar.style.flexBasis = parentStyle.display.includes('flex') && !parentStyle.flexDirection.startsWith('column')
-      ? '100%'
-      : '';
-    if (bar.parentElement !== host || bar.previousElementSibling !== container) {
-      host.insertBefore(bar, container.nextElementSibling);
+    const activeIds = new Set(containers.map(ensureComposerId));
+    document.querySelectorAll('.agx-skill-bar').forEach(el => {
+      const cid = el.dataset?.agxFor;
+      if (!cid || !activeIds.has(cid)) el.remove();
+    });
+
+    for (const container of containers) {
+      const cid = ensureComposerId(container);
+      const host = container.parentElement || container;
+      let bar = Array.from(host.children).find(ch => ch.classList?.contains('agx-skill-bar') && ch.dataset.agxFor === cid)
+        || document.querySelector('.agx-skill-bar[data-agx-for="' + cid + '"]');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'agx-skill-bar';
+        bar.dataset.agxOwned = 'true';
+        bar.dataset.agxFor = cid;
+        bar.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const chip = e.target.closest?.('.agx-skill-chip');
+          if (chip) {
+            e.preventDefault();
+            toggleSkill(chip.dataset.skill);
+            return;
+          }
+          if (e.target.closest?.('.agx-skill-gear')) {
+            e.preventDefault();
+            state.settingsTab = 'composer';
+            openPluginSettings();
+          }
+        });
+      }
+      renderSkillBar(bar, units);
+      // 输入框父级如果是横向 flex，开关条要独占一行，否则会被挤成一根细条
+      const parentStyle = getComputedStyle(host);
+      bar.style.flexBasis = parentStyle.display.includes('flex') && !parentStyle.flexDirection.startsWith('column')
+        ? '100%'
+        : '';
+      if (bar.parentElement !== host || bar.previousElementSibling !== container) {
+        host.insertBefore(bar, container.nextElementSibling);
+      }
     }
   }
 
@@ -4282,16 +7060,22 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       state.skills.units = payload.units.map(u => ({ ...u, pending: false }));
     }
     state.skills.error = payload.ok === false ? t('skillFailed') : '';
-    const bar = document.getElementById(SKILL_BAR_ID);
-    if (bar && payload.ok === false) flashSkillNote(bar, t('skillFailed'), true);
+    if (payload.ok === false) flashAllSkillNotes(t('skillFailed'), true);
     syncSkillBar();
     syncSkillSettingsUI(state.skills.pickerOpen);
   };
 
-  const onComposerInput = () => {
-    const btn = document.getElementById(ENHANCE_BTN_ID);
-    if (!btn) return;
-    refreshEnhanceState(btn);
+  const onComposerInput = (e) => {
+    const box = e?.target?.closest?.('[data-agx-composer-id]');
+    if (box) {
+      const st = enhanceStates.get(box);
+      if (st?.btn) refreshEnhanceState(box, st);
+      return;
+    }
+    for (const c of trackedEnhanceContainers) {
+      const st = enhanceStates.get(c);
+      if (st?.btn) refreshEnhanceState(c, st);
+    }
   };
 
   // 悬停态自己算，不依赖浏览器内部的 :hover：
@@ -4315,6 +7099,788 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const trackHover = (e) => {
     hoverPointer = { x: e.clientX, y: e.clientY };
     applyHoverFromPointer();
+  };
+
+  // --- 对话右键扩展增强：精准识别文件胶囊/链接，按类型分派至本机 IDE / 浏览器 / 访达 ---
+  let ctxToastTimer = null;
+  let ctxActionSeq = 0;
+  let activeCtxItems = [];
+  let activeCtxIndex = -1;
+
+  function displayAppName(app) {
+    if (!app) return '';
+    if (resolveLang(state.settings.language) === 'zh') {
+      if (app.id === 'preview') return '预览';
+      if (app.id === 'textedit') return '文本编辑';
+      if (app.id === 'terminal') return '终端';
+    }
+    return app.name || app.id || '';
+  }
+
+  function showContextToast(message, isError = false) {
+    if (!message) return;
+    let toast = document.getElementById(CONTEXT_TOAST_ID);
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = CONTEXT_TOAST_ID;
+      document.body.appendChild(toast);
+    }
+    toast.textContent = message;
+    toast.dataset.error = isError ? 'true' : 'false';
+    toast.dataset.show = 'true';
+    if (ctxToastTimer) clearTimeout(ctxToastTimer);
+    ctxToastTimer = setTimeout(() => {
+      ctxToastTimer = null;
+      const el = document.getElementById(CONTEXT_TOAST_ID);
+      if (el) el.dataset.show = 'false';
+    }, 1700);
+  }
+
+  function copyPlainText(value, okMsgKey) {
+    const text = String(value || '');
+    if (!text) return;
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok && okMsgKey) showContextToast(t(okMsgKey));
+      } catch {}
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(
+        () => { if (okMsgKey) showContextToast(t(okMsgKey)); },
+        () => fallbackCopy()
+      );
+      return;
+    }
+    fallbackCopy();
+  }
+
+  window.__antigravityXLocalApps = (payload) => {
+    if (!payload) return;
+    if (Array.isArray(payload.apps)) {
+      state.localApps = {
+        platform: String(payload.platform || state.localApps?.platform || ''),
+        apps: payload.apps
+      };
+    }
+    if (payload.workspaces && typeof payload.workspaces === 'object') {
+      state.workspaces = {
+        byConversation: payload.workspaces.byConversation || {},
+        byProject: payload.workspaces.byProject || {},
+        list: Array.isArray(payload.workspaces.list) ? payload.workspaces.list : []
+      };
+    }
+    if (settingsActive && state.settings.masterEnabled && state.settingsTab === 'general') {
+      renderSettingsPanel();
+    }
+  };
+
+  window.__antigravityXContextActionResult = (res) => {
+    if (!res || res.ok) return;
+    if (res.reason === 'not-found') {
+      showContextToast(t('ctxNotFound'), true);
+    } else if (res.reason !== 'invalid-app') {
+      showContextToast(t('ctxOpenFailed'), true);
+    }
+  };
+
+  function sendContextAction(params) {
+    const host = window.__antigravityXContextAction;
+    if (typeof host !== 'function') {
+      showContextToast(t('ctxOpenFailed'), true);
+      return;
+    }
+    const requestId = 'ctx-' + Date.now() + '-' + (++ctxActionSeq);
+    try {
+      host(JSON.stringify({ requestId, ...params }));
+    } catch {
+      showContextToast(t('ctxOpenFailed'), true);
+    }
+  }
+
+  function resolveCtxPlatform() {
+    const p = state.localApps?.platform || '';
+    if (p) return p;
+    const nav = String(navigator.platform || navigator.userAgent || '').toLowerCase();
+    if (nav.includes('mac')) return 'darwin';
+    if (nav.includes('win')) return 'win32';
+    return 'linux';
+  }
+
+  function truncateMiddle(str, maxLen = 48) {
+    const s = String(str || '');
+    if (s.length <= maxLen) return s;
+    const head = Math.max(8, Math.floor((maxLen - 3) * 0.42));
+    const tail = Math.max(10, maxLen - 3 - head);
+    return s.slice(0, head) + '...' + s.slice(s.length - tail);
+  }
+
+  function computeRelativePath(filePath) {
+    const raw = String(filePath || '').trim();
+    if (!raw) return '';
+    const bs = String.fromCharCode(92);
+    const norm = (p) => {
+      let s = String(p || '').trim().split(bs).join('/');
+      while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+      return s;
+    };
+    const normFile = norm(raw);
+    const ws = state.workspaces || {};
+    const { conversationId, projectId } = getSessionContextIds();
+    const candidates = [];
+    const pushCand = (v) => {
+      const nv = norm(v);
+      if (nv && !candidates.includes(nv)) candidates.push(nv);
+    };
+    if (conversationId && ws.byConversation?.[conversationId]) pushCand(ws.byConversation[conversationId]);
+    if (projectId && ws.byProject?.[projectId]) pushCand(ws.byProject[projectId]);
+    if (Array.isArray(ws.list)) {
+      for (const item of ws.list) pushCand(item);
+    }
+    const isWin = resolveCtxPlatform() === 'win32';
+    const cmpFile = isWin ? normFile.toLowerCase() : normFile;
+    for (const base of candidates) {
+      const cmpBase = isWin ? base.toLowerCase() : base;
+      const prefix = cmpBase === '/' ? '/' : cmpBase + '/';
+      if (cmpFile.startsWith(prefix)) {
+        const rel = normFile.slice(prefix.length);
+        if (rel) return rel;
+      }
+    }
+    return '';
+  }
+
+  function ctxIconSvg(key) {
+    const icons = {
+      vscode: '<svg viewBox="0 0 20 20" fill="none"><path d="M14.3 2.3L7.1 8.8L3.7 6.2L2.2 7L5.2 10L2.2 13L3.7 13.8L7.1 11.2L14.3 17.7L17.5 16.2V3.8L14.3 2.3ZM14.2 6.2V13.8L9.6 10L14.2 6.2Z" fill="#007ACC"/></svg>',
+      cursor: '<svg viewBox="0 0 20 20" fill="none"><path d="M10 2L17 6V14L10 18L3 14V6L10 2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 2V10L17 6M10 10L3 6M10 10V18" stroke="currentColor" stroke-width="1.4"/></svg>',
+      xcode: '<svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="15" height="15" rx="3.5" fill="rgba(37,99,235,0.14)" stroke="#2563eb" stroke-width="1.3"/><path d="M7.2 13.5L13.2 6.5M6.5 7.2L8.8 9.5M11.2 11.9L13.5 13.5" stroke="#2563eb" stroke-width="1.7" stroke-linecap="round"/></svg>',
+      'android-studio': '<svg viewBox="0 0 20 20" fill="none"><path d="M6.2 7.2C6.2 5.1 7.9 3.6 10 3.6C12.1 3.6 13.8 5.1 13.8 7.2V8H6.2V7.2Z" fill="#10b981"/><path d="M6.5 4.2L5.3 2.6M13.5 4.2L14.7 2.6" stroke="#10b981" stroke-width="1.4" stroke-linecap="round"/><path d="M10 8V16.8M6.5 16.8L10 11L13.5 16.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      deveco: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="#0ea5e9" stroke-width="1.7"/><circle cx="10" cy="10" r="2.7" fill="#0ea5e9"/></svg>',
+      safari: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.5" stroke="#0ea5e9" stroke-width="1.6"/><path d="M13.6 6.4L11.2 11.2L6.4 13.6L8.8 8.8L13.6 6.4Z" fill="#0ea5e9"/></svg>',
+      edge: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="#0284c7" stroke-width="1.6"/><path d="M5.5 10.5C6.2 7.6 8.9 6.2 12 7C14 7.5 15.2 9.1 15.2 10.8C13.6 10.2 11.4 10.5 9.8 11.6C8.1 12.8 7.6 14.8 9.2 16.5" stroke="#10b981" stroke-width="1.6" stroke-linecap="round"/></svg>',
+      chrome: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.3" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2.8" fill="#2563eb"/><path d="M10 7.2H16.8M7.5 11.4L4.2 5.7M12.5 11.4L9.2 17" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      firefox: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.3" stroke="#f97316" stroke-width="1.7"/><path d="M10 6C12.3 6 14 7.8 14 10C14 12.2 12.2 14 10 14C7.8 14 6.2 12.2 6.5 10" stroke="#f97316" stroke-width="1.5" stroke-linecap="round"/></svg>',
+      browser: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.3" stroke="currentColor" stroke-width="1.5"/><path d="M3 10H17M10 2.7C12.2 5.2 12.2 14.8 10 17.3M10 2.7C7.8 5.2 7.8 14.8 10 17.3" stroke="currentColor" stroke-width="1.3"/></svg>',
+      terminal: '<svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2.8" stroke="currentColor" stroke-width="1.5"/><path d="M5.8 8L8.8 10.5L5.8 13M10.2 13H14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      finder: '<svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2.8" stroke="#2563eb" stroke-width="1.5"/><path d="M10 3.5V16.5M6.5 8V9.2M13.5 8V9.2M6.8 12.4C8.4 13.7 11.6 13.7 13.2 12.4" stroke="#2563eb" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      copy: '<svg viewBox="0 0 20 20" fill="none"><rect x="7" y="7" width="9.5" height="9.5" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M13 7V5C13 4.17 12.33 3.5 11.5 3.5H5C4.17 3.5 3.5 4.17 3.5 5V11.5C3.5 12.33 4.17 13 5 13H7" stroke="currentColor" stroke-width="1.5"/></svg>',
+      dir: '<svg viewBox="0 0 20 20" fill="none"><path d="M2.8 5.5C2.8 4.67 3.47 4 4.3 4H8.2L9.8 5.8H15.7C16.53 5.8 17.2 6.47 17.2 7.3V14.5C17.2 15.33 16.53 16 15.7 16H4.3C3.47 16 2.8 15.33 2.8 14.5V5.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+      url: '<svg viewBox="0 0 20 20" fill="none"><path d="M8.4 11.6L11.6 8.4M7.2 14.4L5.6 16C4.27 17.33 2.67 15.73 4 14.4L6.4 12M12.8 5.6L14.4 4C15.73 2.67 17.33 4.27 16 5.6L13.6 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+      file: '<svg viewBox="0 0 20 20" fill="none"><path d="M5.2 2.8H11.5L15.2 6.5V16.2C15.2 16.75 14.75 17.2 14.2 17.2H5.2C4.65 17.2 4.2 16.75 4.2 16.2V3.8C4.2 3.25 4.65 2.8 5.2 2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11.2 2.8V6.8H15.2" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+      jetbrains: '<svg viewBox="0 0 20 20" fill="none"><rect x="3" y="3" width="14" height="14" rx="3" stroke="currentColor" stroke-width="1.5"/><path d="M6.2 13.5H11" stroke="#f97316" stroke-width="1.8" stroke-linecap="round"/><path d="M6.2 7.2H9.5M6.2 10.2H12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      editor: '<svg viewBox="0 0 20 20" fill="none"><path d="M4.5 15.5L8 14.7L15.4 7.3C16 6.7 16 5.7 15.4 5.1L14.9 4.6C14.3 4 13.3 4 12.7 4.6L5.3 12L4.5 15.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+      textedit: '<svg viewBox="0 0 20 20" fill="none"><rect x="3.5" y="3" width="13" height="14" rx="2.5" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 7.2H13.5M6.5 10.2H13.5M6.5 13.2H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      markdown: '<svg viewBox="0 0 20 20" fill="none"><rect x="2.8" y="4.5" width="14.4" height="11" rx="2.2" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 12.8V7.2L8 10L10.5 7.2V12.8M13.5 7.2V12.4M11.8 10.7L13.5 12.6L15.2 10.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      preview: '<svg viewBox="0 0 20 20" fill="none"><circle cx="9.2" cy="9.2" r="5.5" stroke="#0ea5e9" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="#0ea5e9" stroke-width="1.8" stroke-linecap="round"/></svg>',
+      office: '<svg viewBox="0 0 20 20" fill="none"><rect x="3.5" y="3" width="13" height="14" rx="2.5" stroke="#ef4444" stroke-width="1.5"/><path d="M6.8 7.5H13.2M6.8 10.3H13.2M6.8 13.1H11.2" stroke="#ef4444" stroke-width="1.4" stroke-linecap="round"/></svg>',
+      media: '<svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.5"/><path d="M8.3 7.2L13.4 10L8.3 12.8V7.2Z" fill="currentColor"/></svg>',
+      default: '<svg viewBox="0 0 20 20" fill="none"><path d="M7 13L13.5 6.5M8.5 6.2H13.8V11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3" stroke="currentColor" stroke-width="1.3" opacity="0.55"/></svg>'
+    };
+    return icons[key] || icons.file;
+  }
+
+  function isInsideConversationContent(el) {
+    if (!el || isPluginDom(el)) return false;
+    if (el.closest('[data-testid="agent-input-box"], .agy-composer-footer, [data-testid="settings-sidebar"]')) return false;
+    const dlg = el.closest('[role="dialog"]');
+    if (dlg && dlg.querySelector('[data-testid="settings-sidebar"], #' + SETTINGS_PANEL_ID)) return false;
+    return Boolean(el.closest(
+      '[data-markdown-root], [data-testid="agent-response"], [data-testid="planner-response-text"], [data-testid="user-message"], [data-testid="user-message-content"], [data-testid="changed-files-card"]'
+    ));
+  }
+
+  function parseUrlTarget(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return {
+        kind: 'url',
+        url: u.href,
+        host: u.host || u.href,
+        rawUrl: u.href
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function parseFileTarget(rawUri, fallbackTitle) {
+    const src = String(rawUri || '').trim();
+    if (!src) return null;
+    const hashIdx = src.indexOf('#');
+    const clean = hashIdx >= 0 ? src.slice(0, hashIdx) : src;
+    const frag = hashIdx >= 0 ? src.slice(hashIdx) : '';
+    const lineMatch = frag.match(/^#L([0-9]+)/i);
+    const line = lineMatch ? parseInt(lineMatch[1], 10) || 0 : 0;
+
+    let path = clean;
+    if (path.toLowerCase().startsWith('file://')) {
+      path = path.slice(7);
+      if (path.toLowerCase().startsWith('localhost/')) path = path.slice(9);
+      try { path = decodeURIComponent(path); } catch {}
+      if (path.length >= 3 && path[0] === '/' && path[2] === ':' && /[A-Za-z]/.test(path[1])) {
+        path = path.slice(1);
+      }
+    }
+    const bs = String.fromCharCode(92);
+    const hasSep = path.includes('/') || path.includes(bs);
+    if (!hasSep && fallbackTitle) {
+      const ft = String(fallbackTitle).trim().split('#')[0];
+      if (ft.includes('/') || ft.includes(bs)) path = ft;
+    }
+    if (!path || (!path.includes('/') && !path.includes(bs))) return null;
+
+    const hadTrailingSlash = path.length > 1 && (path.endsWith('/') || path.endsWith(bs));
+    let normalized = path.split(bs).join('/');
+    while (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+    const parts = normalized.split('/');
+    const name = parts[parts.length - 1] || normalized;
+    const dotIdx = name.lastIndexOf('.');
+    const ext = dotIdx > 0 && dotIdx < name.length - 1 ? name.slice(dotIdx + 1).toLowerCase() : '';
+    return {
+      kind: 'file',
+      path,
+      name,
+      line,
+      ext,
+      isDirHint: hadTrailingSlash,
+      rawUri: src
+    };
+  }
+
+  function resolveContextTarget(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el || !isInsideConversationContent(el)) return null;
+
+    const uriEl = el.closest('[data-uri]');
+    if (uriEl) {
+      const rawUri = (uriEl.getAttribute('data-uri') || '').trim();
+      const low = rawUri.toLowerCase();
+      if (low.startsWith('http://') || low.startsWith('https://')) {
+        return parseUrlTarget(rawUri);
+      }
+      const isWinAbs = rawUri.length >= 3 && /[A-Za-z]/.test(rawUri[0]) && rawUri[1] === ':' && (rawUri[2] === '/' || rawUri[2] === String.fromCharCode(92));
+      if (low.startsWith('file://') || rawUri.startsWith('/') || isWinAbs) {
+        return parseFileTarget(rawUri, uriEl.getAttribute('title') || uriEl.textContent);
+      }
+      return null;
+    }
+
+    const linkEl = el.closest('a[href]');
+    if (linkEl) {
+      const href = (linkEl.getAttribute('href') || '').trim();
+      const low = href.toLowerCase();
+      if (low.startsWith('http://') || low.startsWith('https://')) {
+        return parseUrlTarget(href);
+      }
+      if (low.startsWith('file://')) {
+        return parseFileTarget(href, linkEl.getAttribute('title') || linkEl.textContent);
+      }
+    }
+    return null;
+  }
+
+  const CTX_WEB_EXTS = new Set(['html', 'htm', 'xhtml', 'svg']);
+  const CTX_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif', 'heic', 'avif']);
+  const CTX_WORD_EXTS = new Set(['doc', 'docx', 'rtf', 'pages']);
+  const CTX_EXCEL_EXTS = new Set(['xls', 'xlsx', 'numbers']);
+  const CTX_PPT_EXTS = new Set(['ppt', 'pptx', 'key']);
+  const CTX_MEDIA_EXTS = new Set(['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg']);
+  const CTX_MD_EXTS = new Set(['md', 'mdx', 'markdown']);
+  const CTX_APPLE_EXTS = new Set(['swift', 'm', 'mm', 'xib', 'storyboard', 'pbxproj', 'xcworkspacedata', 'metal', 'entitlements', 'plist']);
+  const CTX_ANDROID_EXTS = new Set(['kt', 'kts', 'java', 'gradle', 'pro', 'aidl']);
+  const CTX_HARMONY_EXTS = new Set(['ets', 'hml', 'json5']);
+  const CTX_RUST_EXTS = new Set(['rs']);
+  const CTX_GO_EXTS = new Set(['go']);
+  const CTX_PY_EXTS = new Set(['py', 'pyw', 'ipynb']);
+  const CTX_C_EXTS = new Set(['c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh']);
+  const CTX_PHP_EXTS = new Set(['php', 'phtml']);
+  const CTX_DOTNET_EXTS = new Set(['cs', 'fs', 'vb', 'csproj', 'sln']);
+  const CTX_WEB_CODE_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'svelte', 'astro', 'css', 'scss', 'less', 'sass', 'json', 'jsonc', 'html', 'htm', 'xhtml', 'svg', 'xml']);
+
+  function scoreIdeForExt(app, ext, isDir) {
+    let score = 20;
+    const tags = Array.isArray(app.tags) ? app.tags : [];
+    if (isDir) {
+      if (['vscode', 'vscode-insiders', 'cursor', 'windsurf', 'trae', 'zed'].includes(app.id)) score = 90;
+      else if (app.id === 'textedit' || tags.includes('markdown')) score = 0;
+      else score = 60;
+      return score;
+    }
+    if (CTX_MD_EXTS.has(ext)) {
+      if (app.id === 'typora' || app.id === 'obsidian') score = 95;
+      else if (tags.includes('general')) score = 80;
+      else if (app.id === 'textedit') score = 30;
+      else score = 45;
+      return score;
+    }
+    if (app.id === 'typora' || app.id === 'obsidian') return 0;
+    if (CTX_APPLE_EXTS.has(ext)) {
+      if (app.id === 'xcode') score = 100;
+      else if (tags.includes('general')) score = 65;
+    } else if (CTX_ANDROID_EXTS.has(ext)) {
+      if (app.id === 'android-studio') score = 100;
+      else if (app.id === 'idea') score = 92;
+      else if (tags.includes('general')) score = 60;
+    } else if (CTX_HARMONY_EXTS.has(ext)) {
+      if (app.id === 'deveco-studio') score = 100;
+      else if (tags.includes('general')) score = 60;
+    } else if (CTX_RUST_EXTS.has(ext)) {
+      if (app.id === 'rustrover') score = 100;
+      else if (app.id === 'zed') score = 92;
+      else if (tags.includes('general')) score = 75;
+    } else if (CTX_GO_EXTS.has(ext)) {
+      if (app.id === 'goland') score = 100;
+      else if (tags.includes('general')) score = 80;
+    } else if (CTX_PY_EXTS.has(ext)) {
+      if (app.id === 'pycharm') score = 100;
+      else if (tags.includes('general')) score = 80;
+    } else if (CTX_C_EXTS.has(ext)) {
+      if (app.id === 'clion') score = 100;
+      else if (app.id === 'xcode') score = 88;
+      else if (tags.includes('general')) score = 75;
+    } else if (CTX_PHP_EXTS.has(ext)) {
+      if (app.id === 'phpstorm') score = 100;
+      else if (tags.includes('general')) score = 75;
+    } else if (CTX_DOTNET_EXTS.has(ext)) {
+      if (app.id === 'rider') score = 100;
+      else if (tags.includes('general')) score = 70;
+    } else if (CTX_WEB_CODE_EXTS.has(ext)) {
+      if (['vscode', 'vscode-insiders', 'cursor', 'windsurf', 'trae', 'webstorm', 'zed'].includes(app.id)) score = 90;
+      else if (ext === 'xml' && app.id === 'android-studio') score = 82;
+      else if (tags.includes('text')) score = 45;
+    } else {
+      if (tags.includes('general')) score = 82;
+      else if (tags.includes('text') && app.id !== 'textedit') score = 60;
+    }
+    if (app.id === 'textedit') score = 10;
+    return score;
+  }
+
+  function buildContextMenuModel(target, selectionText) {
+    const apps = Array.isArray(state.localApps?.apps) ? state.localApps.apps : [];
+    const platform = resolveCtxPlatform();
+    const ideApps = apps.filter(a => a.category === 'ide');
+    const browserApps = apps.filter(a => a.category === 'browser');
+    const terminalApps = apps.filter(a => a.category === 'terminal');
+    const viewerApps = apps.filter(a => a.category === 'viewer' || a.category === 'office' || a.category === 'media');
+
+    const revealLabel = platform === 'darwin'
+      ? t('ctxRevealFinder')
+      : (platform === 'win32' ? t('ctxRevealExplorer') : t('ctxRevealLinux'));
+    const openDirLabel = platform === 'darwin'
+      ? t('ctxOpenDirFinder')
+      : (platform === 'win32' ? t('ctxOpenDirExplorer') : t('ctxOpenDirLinux'));
+
+    const sections = [];
+
+    if (target.kind === 'url') {
+      const browserItems = [
+        {
+          label: t('ctxOpenDefaultBrowser'),
+          icon: ctxIconSvg('browser'),
+          run: () => sendContextAction({ action: 'openDefault', targetType: 'url', target: target.url })
+        },
+        ...browserApps.map(app => ({
+          label: displayAppName(app),
+          icon: ctxIconSvg(app.iconKey || 'browser'),
+          run: () => sendContextAction({ action: 'openWithApp', appId: app.id, targetType: 'url', target: target.url })
+        }))
+      ];
+      sections.push({ title: t('ctxGroupBrowser'), items: browserItems });
+
+      const copyItems = [
+        {
+          label: t('ctxCopyLink'),
+          icon: ctxIconSvg('copy'),
+          run: () => copyPlainText(target.url, 'ctxCopiedLink')
+        }
+      ];
+      if (selectionText) {
+        copyItems.push({
+          label: t('ctxCopySelection'),
+          icon: ctxIconSvg('copy'),
+          run: () => copyPlainText(selectionText, 'ctxCopiedText')
+        });
+      }
+      sections.push({ title: t('ctxGroupCopy'), items: copyItems });
+      return {
+        header: {
+          kind: 'url',
+          icon: ctxIconSvg('url'),
+          title: target.host,
+          subtitle: truncateMiddle(target.url, 48),
+          badge: 'URL'
+        },
+        sections
+      };
+    }
+
+    const ext = target.ext || '';
+    const isDir = target.isDirHint === true;
+    const isWebFile = !isDir && CTX_WEB_EXTS.has(ext);
+    const isImage = !isDir && CTX_IMAGE_EXTS.has(ext);
+    const isPdf = !isDir && ext === 'pdf';
+    const isWord = !isDir && CTX_WORD_EXTS.has(ext);
+    const isExcel = !isDir && CTX_EXCEL_EXTS.has(ext);
+    const isPpt = !isDir && CTX_PPT_EXTS.has(ext);
+    const isMedia = !isDir && CTX_MEDIA_EXTS.has(ext);
+
+    const buildRankedIdes = () => ideApps
+      .map((app, idx) => ({ app, idx, score: scoreIdeForExt(app, ext, isDir) }))
+      .filter(entry => entry.score > 0)
+      .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+      .map((entry, pos) => ({
+        label: displayAppName(entry.app),
+        icon: ctxIconSvg(entry.app.iconKey || 'file'),
+        tag: pos === 0 && entry.score >= 85 ? t('ctxBadgeRec') : '',
+        run: () => sendContextAction({
+          action: 'openWithApp',
+          appId: entry.app.id,
+          targetType: 'file',
+          target: target.path,
+          line: target.line
+        })
+      }));
+
+    if (isDir) {
+      const sysItems = [
+        {
+          label: openDirLabel,
+          icon: ctxIconSvg('finder'),
+          tag: t('ctxBadgeRec'),
+          run: () => sendContextAction({ action: 'revealInFinder', targetType: 'file', target: target.path, openDir: true })
+        }
+      ];
+      if (terminalApps.length > 0) {
+        const term = terminalApps[0];
+        sysItems.push({
+          label: t('ctxOpenTerminalIn').replace('{app}', displayAppName(term)),
+          icon: ctxIconSvg('terminal'),
+          run: () => sendContextAction({ action: 'openInTerminal', appId: term.id, targetType: 'file', target: target.path })
+        });
+      } else {
+        sysItems.push({
+          label: t('ctxOpenTerminal'),
+          icon: ctxIconSvg('terminal'),
+          run: () => sendContextAction({ action: 'openInTerminal', targetType: 'file', target: target.path })
+        });
+      }
+      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+      const ideItems = buildRankedIdes();
+      if (ideItems.length) sections.push({ title: t('ctxGroupIde'), items: ideItems });
+    } else if (isWebFile) {
+      if (browserApps.length) {
+        sections.push({
+          title: t('ctxGroupBrowser'),
+          items: browserApps.map(app => ({
+            label: displayAppName(app),
+            icon: ctxIconSvg(app.iconKey || 'browser'),
+            run: () => sendContextAction({ action: 'openWithApp', appId: app.id, targetType: 'file', target: target.path })
+          }))
+        });
+      }
+      const ideItems = buildRankedIdes();
+      if (ideItems.length) sections.push({ title: t('ctxGroupIde'), items: ideItems });
+      const sysItems = [
+        {
+          label: revealLabel,
+          icon: ctxIconSvg('finder'),
+          run: () => sendContextAction({ action: 'revealInFinder', targetType: 'file', target: target.path })
+        }
+      ];
+      if (!browserApps.length) {
+        sysItems.push({
+          label: t('ctxOpenDefault'),
+          icon: ctxIconSvg('default'),
+          run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
+        });
+      }
+      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+    } else if (isImage || isPdf || isWord || isExcel || isPpt || isMedia) {
+      const matchedViewers = viewerApps.filter(app => {
+        const tags = Array.isArray(app.tags) ? app.tags : [];
+        if (isImage) return tags.includes('image');
+        if (isPdf) return tags.includes('pdf');
+        if (isWord) return tags.includes('word');
+        if (isExcel) return tags.includes('excel');
+        if (isPpt) return tags.includes('ppt');
+        if (isMedia) return tags.includes('media');
+        return false;
+      });
+      const viewerItems = matchedViewers.map(app => ({
+        label: displayAppName(app),
+        icon: ctxIconSvg(app.iconKey || 'file'),
+        run: () => sendContextAction({ action: 'openWithApp', appId: app.id, targetType: 'file', target: target.path })
+      }));
+      viewerItems.push({
+        label: t('ctxOpenDefault'),
+        icon: ctxIconSvg('default'),
+        run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
+      });
+      sections.push({ title: t('ctxGroupViewer'), items: viewerItems });
+
+      if ((isImage || isPdf) && browserApps.length) {
+        sections.push({
+          title: t('ctxGroupBrowser'),
+          items: browserApps.map(app => ({
+            label: displayAppName(app),
+            icon: ctxIconSvg(app.iconKey || 'browser'),
+            run: () => sendContextAction({ action: 'openWithApp', appId: app.id, targetType: 'file', target: target.path })
+          }))
+        });
+      }
+      sections.push({
+        title: t('ctxGroupSystem'),
+        items: [{
+          label: revealLabel,
+          icon: ctxIconSvg('finder'),
+          run: () => sendContextAction({ action: 'revealInFinder', targetType: 'file', target: target.path })
+        }]
+      });
+    } else {
+      const ideItems = buildRankedIdes();
+      if (ideItems.length) {
+        sections.push({ title: t('ctxGroupIde'), items: ideItems });
+      }
+      const sysItems = [
+        {
+          label: revealLabel,
+          icon: ctxIconSvg('finder'),
+          run: () => sendContextAction({ action: 'revealInFinder', targetType: 'file', target: target.path })
+        },
+        {
+          label: terminalApps.length
+            ? t('ctxOpenTerminalIn').replace('{app}', displayAppName(terminalApps[0]))
+            : t('ctxOpenTerminal'),
+          icon: ctxIconSvg('terminal'),
+          run: () => sendContextAction({
+            action: 'openInTerminal',
+            appId: terminalApps[0]?.id || '',
+            targetType: 'file',
+            target: target.path
+          })
+        },
+        {
+          label: t('ctxOpenDefault'),
+          icon: ctxIconSvg('default'),
+          run: () => sendContextAction({ action: 'openDefault', targetType: 'file', target: target.path })
+        }
+      ];
+      sections.push({ title: t('ctxGroupSystem'), items: sysItems });
+    }
+
+    const relPath = computeRelativePath(target.path);
+    const copyItems = [
+      {
+        label: t('ctxCopyPath'),
+        icon: ctxIconSvg('copy'),
+        run: () => copyPlainText(target.path, 'ctxCopiedPath')
+      }
+    ];
+    if (relPath) {
+      copyItems.push({
+        label: t('ctxCopyRelPath'),
+        icon: ctxIconSvg('copy'),
+        run: () => copyPlainText(relPath, 'ctxCopiedRelPath')
+      });
+    }
+    copyItems.push({
+      label: t('ctxCopyName'),
+      icon: ctxIconSvg('copy'),
+      run: () => copyPlainText(target.name, 'ctxCopiedName')
+    });
+    if (selectionText) {
+      copyItems.push({
+        label: t('ctxCopySelection'),
+        icon: ctxIconSvg('copy'),
+        run: () => copyPlainText(selectionText, 'ctxCopiedText')
+      });
+    }
+    sections.push({ title: t('ctxGroupCopy'), items: copyItems });
+
+    const headKind = isDir ? 'dir' : (isWebFile ? 'web' : 'code');
+    const titleText = target.line > 0 ? target.name + ':' + target.line : target.name;
+    const badge = isDir ? t('ctxDirLabel') : (ext ? ext.toUpperCase().slice(0, 8) : 'FILE');
+    return {
+      header: {
+        kind: headKind,
+        icon: isDir ? ctxIconSvg('dir') : (isWebFile ? ctxIconSvg('browser') : ctxIconSvg('file')),
+        title: titleText,
+        subtitle: truncateMiddle(target.path, 48),
+        badge
+      },
+      sections
+    };
+  }
+
+  function closeContextMenu() {
+    activeCtxItems = [];
+    activeCtxIndex = -1;
+    const el = document.getElementById(CONTEXT_MENU_ID);
+    if (el) el.remove();
+  }
+
+  function setActiveContextIndex(nextIdx) {
+    const menu = document.getElementById(CONTEXT_MENU_ID);
+    if (!menu || !activeCtxItems.length) return;
+    const max = activeCtxItems.length - 1;
+    const clamped = nextIdx < 0 ? max : (nextIdx > max ? 0 : nextIdx);
+    activeCtxIndex = clamped;
+    const buttons = menu.querySelectorAll('.agx-cm-item');
+    buttons.forEach((btn, idx) => {
+      const active = idx === clamped;
+      btn.dataset.active = active ? 'true' : 'false';
+      if (active) {
+        try { btn.scrollIntoView({ block: 'nearest' }); } catch {}
+      }
+    });
+  }
+
+  function openEnhancedContextMenu(x, y, model) {
+    closeContextMenu();
+    const menu = document.createElement('div');
+    menu.id = CONTEXT_MENU_ID;
+    menu.setAttribute('role', 'menu');
+
+    activeCtxItems = [];
+    activeCtxIndex = -1;
+    let html = '';
+    const hdr = model.header;
+    html += '<div class="agx-cm-header">';
+    html += '<span class="agx-cm-head-ico" data-kind="' + escapeHtml(hdr.kind) + '">' + hdr.icon + '</span>';
+    html += '<div class="agx-cm-head-main">';
+    html += '<div class="agx-cm-head-top">';
+    html += '<span class="agx-cm-title">' + escapeHtml(hdr.title) + '</span>';
+    if (hdr.badge) html += '<span class="agx-cm-ext">' + escapeHtml(hdr.badge) + '</span>';
+    html += '</div>';
+    html += '<div class="agx-cm-sub" title="' + escapeHtml(hdr.subtitle) + '">' + escapeHtml(hdr.subtitle) + '</div>';
+    html += '</div></div>';
+
+    model.sections.forEach((sec, secIdx) => {
+      if (!sec.items || !sec.items.length) return;
+      if (secIdx > 0) html += '<div class="agx-cm-sep"></div>';
+      if (sec.title) html += '<div class="agx-cm-group">' + escapeHtml(sec.title) + '</div>';
+      for (const item of sec.items) {
+        const idx = activeCtxItems.length;
+        activeCtxItems.push(item);
+        html += '<button type="button" class="agx-cm-item" role="menuitem" data-cm-idx="' + idx + '">';
+        html += '<span class="agx-cm-ico">' + item.icon + '</span>';
+        html += '<span class="agx-cm-label">' + escapeHtml(item.label) + '</span>';
+        if (item.tag) html += '<span class="agx-cm-tag">' + escapeHtml(item.tag) + '</span>';
+        html += '</button>';
+      }
+    });
+
+    html += '<div class="agx-cm-sep"></div>';
+    html += '<div class="agx-cm-footer">' + escapeHtml(t('ctxShiftHint')) + '</div>';
+
+    menu.innerHTML = html;
+    menu.style.left = '-9999px';
+    menu.style.top = '-9999px';
+    document.body.appendChild(menu);
+
+    menu.querySelectorAll('.agx-cm-item').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const idx = Number(btn.getAttribute('data-cm-idx'));
+        const item = activeCtxItems[idx];
+        closeContextMenu();
+        if (item && typeof item.run === 'function') item.run();
+      });
+    });
+
+    const rect = menu.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const pad = 8;
+    let left = x + 2;
+    let top = y + 2;
+    let ox = 'left';
+    let oy = 'top';
+    if (left + rect.width > vw - pad) {
+      left = Math.max(pad, x - rect.width - 2);
+      ox = 'right';
+    }
+    if (top + rect.height > vh - pad) {
+      top = Math.max(pad, y - rect.height - 2);
+      oy = 'bottom';
+    }
+    left = Math.max(pad, Math.min(vw - rect.width - pad, left));
+    top = Math.max(pad, Math.min(vh - rect.height - pad, top));
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(top) + 'px';
+    menu.style.setProperty('--agx-cm-origin', oy + ' ' + ox);
+
+    requestAnimationFrame(() => {
+      if (menu.isConnected) menu.dataset.open = 'true';
+    });
+  }
+
+  const onConversationContextMenu = (e) => {
+    if (e.shiftKey || !state.settings.masterEnabled || !state.settings.contextMenuEnhance) {
+      closeContextMenu();
+      return;
+    }
+    const target = resolveContextTarget(e.target);
+    if (!target) {
+      closeContextMenu();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    let selText = '';
+    try { selText = (window.getSelection()?.toString() || '').trim(); } catch {}
+    const model = buildContextMenuModel(target, selText);
+    openEnhancedContextMenu(e.clientX, e.clientY, model);
+  };
+
+  const onDocMouseDownCloseContext = (e) => {
+    if (e.button === 2) return;
+    const menu = document.getElementById(CONTEXT_MENU_ID);
+    if (!menu) return;
+    if (!e.target?.closest?.('#' + CONTEXT_MENU_ID)) closeContextMenu();
+  };
+
+  const onDocScrollCloseContext = (e) => {
+    const menu = document.getElementById(CONTEXT_MENU_ID);
+    if (!menu) return;
+    if (e.target && (e.target === menu || menu.contains(e.target))) return;
+    closeContextMenu();
+  };
+
+  const onDocKeyContextMenu = (e) => {
+    const menu = document.getElementById(CONTEXT_MENU_ID);
+    if (!menu) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextMenu();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveContextIndex(activeCtxIndex < 0 ? 0 : activeCtxIndex + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveContextIndex(activeCtxIndex < 0 ? activeCtxItems.length - 1 : activeCtxIndex - 1);
+    } else if (e.key === 'Enter' && activeCtxIndex >= 0) {
+      const item = activeCtxItems[activeCtxIndex];
+      if (item) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu();
+        item.run();
+      }
+    }
   };
 
   function findCardMountTarget(settingsBtn) {
@@ -4369,9 +7935,12 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       }
     }
     syncBeam();
+    syncComposerBorder();
+    syncModelRail();
     syncEnhancer();
     syncSkillBar();
     ensureSettingsEntry();
+    maybeSilentSyncContextQuotaIndicator();
     maybeAutoCheckUpdate();
   }
 
@@ -4387,9 +7956,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     if (Array.isArray(mutations) && mutations.every(m =>
       m.target?.id === WIDGET_ID || m.target?.closest?.('#' + WIDGET_ID) ||
       m.target?.id === SETTINGS_PANEL_ID || m.target?.closest?.('#' + SETTINGS_PANEL_ID) ||
-      m.target?.id === ENHANCE_BTN_ID || m.target?.closest?.('#' + ENHANCE_BTN_ID) ||
-      m.target?.id === ENHANCE_UNDO_ID || m.target?.closest?.('#' + ENHANCE_UNDO_ID) ||
-      m.target?.id === SKILL_BAR_ID || m.target?.closest?.('#' + SKILL_BAR_ID)
+      m.target?.id === MODEL_POPOVER_ID || m.target?.closest?.('#' + MODEL_POPOVER_ID) ||
+      m.target?.id === EFFORT_POPOVER_ID || m.target?.closest?.('#' + EFFORT_POPOVER_ID) ||
+      m.target?.id === CONTEXT_MENU_ID || m.target?.closest?.('#' + CONTEXT_MENU_ID) ||
+      m.target?.id === CONTEXT_TOAST_ID || m.target?.closest?.('#' + CONTEXT_TOAST_ID) ||
+      m.target?.closest?.('[data-agx-owned="true"]')
     )) {
       return;
     }
@@ -4434,6 +8005,31 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   // 那样每次划过内部节点都会误清悬停态（表现为展开动画反复被打断）。
   document.addEventListener('mouseleave', onPointerGone);
   window.addEventListener('blur', onPointerGone);
+  const onDocClickCloseModel = (e) => {
+    // 后台静默操作原生菜单时合成派发的 click 不应误关用户刚重新点开的弹窗
+    if (!e.isTrusted && (nativeSwitching || document.documentElement.getAttribute('data-agx-silent-menu') === 'true')) return;
+    if (modelPopoverOpen && !e.target?.closest?.('#' + MODEL_POPOVER_ID) && !e.target?.closest?.('.agx-mr-model-btn')) {
+      closeModelPopover();
+    }
+    if (effortPopoverOpen && !e.target?.closest?.('#' + EFFORT_POPOVER_ID) && !e.target?.closest?.('.agx-mr-effort-btn')) {
+      closeEffortPopover();
+    }
+  };
+  const onDocKeyCloseModel = (e) => {
+    if (!e.isTrusted && (nativeSwitching || document.documentElement.getAttribute('data-agx-silent-menu') === 'true')) return;
+    if (e.key === 'Escape') {
+      if (modelPopoverOpen) closeModelPopover();
+      if (effortPopoverOpen) closeEffortPopover();
+    }
+  };
+  document.addEventListener('click', onDocClickCloseModel, true);
+  document.addEventListener('keydown', onDocKeyCloseModel, true);
+  document.addEventListener('contextmenu', onConversationContextMenu, true);
+  document.addEventListener('mousedown', onDocMouseDownCloseContext, true);
+  document.addEventListener('scroll', onDocScrollCloseContext, true);
+  document.addEventListener('keydown', onDocKeyContextMenu, true);
+  window.addEventListener('resize', closeContextMenu);
+  window.addEventListener('blur', closeContextMenu);
 
   window.__antigravityXCleanup = () => {
     observer.disconnect();
@@ -4447,21 +8043,33 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     document.removeEventListener('mousemove', trackHover, true);
     document.removeEventListener('mouseleave', onPointerGone);
     window.removeEventListener('blur', onPointerGone);
+    document.removeEventListener('click', onDocClickCloseModel, true);
+    document.removeEventListener('keydown', onDocKeyCloseModel, true);
+    document.removeEventListener('contextmenu', onConversationContextMenu, true);
+    document.removeEventListener('mousedown', onDocMouseDownCloseContext, true);
+    document.removeEventListener('scroll', onDocScrollCloseContext, true);
+    document.removeEventListener('keydown', onDocKeyContextMenu, true);
+    window.removeEventListener('resize', closeContextMenu);
+    window.removeEventListener('blur', closeContextMenu);
+    closeContextMenu();
+    if (ctxToastTimer) clearTimeout(ctxToastTimer);
+    ctxToastTimer = null;
+    document.getElementById(CONTEXT_TOAST_ID)?.remove();
     hoverPointer = null;
     if (enhancePlaceRaf) cancelAnimationFrame(enhancePlaceRaf);
     enhancePlaceRaf = null;
-    if (enhanceFlashTimer) clearTimeout(enhanceFlashTimer);
-    enhanceFlashTimer = null;
     if (beamRaf) cancelAnimationFrame(beamRaf);
     beamRaf = null;
-    if (pendingModelEnhance) {
-      clearTimeout(pendingModelEnhance.timer);
-      pendingModelEnhance = null;
+    for (const c of Array.from(trackedEnhanceContainers)) {
+      cleanupEnhancerContainer(c);
     }
-    document.getElementById(BEAM_CANVAS_ID)?.remove();
-    document.getElementById(ENHANCE_BTN_ID)?.remove();
-    document.getElementById(ENHANCE_UNDO_ID)?.remove();
-    document.getElementById(SKILL_BAR_ID)?.remove();
+    pendingEnhanceByRequestId.clear();
+    document.documentElement.removeAttribute('data-agx-silent-menu');
+    document.documentElement.removeAttribute('data-agx-silent-settings');
+    cleanupModelRail();
+    document.querySelectorAll('[data-agx-owned="true"]').forEach(el => el.remove());
+    [COMPOSER_BORDER_ID, BEAM_CANVAS_ID, ENHANCE_BTN_ID, ENHANCE_UNDO_ID, SKILL_BAR_ID,
+     MODEL_RAIL_WRAP_ID, MAX_BADGE_ID, RAIL_SHOCKWAVE_ID].forEach(id => document.getElementById(id)?.remove());
     if (skillNoteTimer) clearTimeout(skillNoteTimer);
     skillNoteTimer = null;
     document.getElementById(SETTINGS_NAV_ID)?.remove();
@@ -4548,6 +8156,7 @@ class CdpSession {
           await this.send('Runtime.addBinding', { name: '__antigravityXEnhancePrompt' });
           await this.send('Runtime.addBinding', { name: '__antigravityXSkills' });
           await this.send('Runtime.addBinding', { name: '__antigravityXOpenUrl' });
+          await this.send('Runtime.addBinding', { name: '__antigravityXContextAction' });
           if (MOUNT_BOOT_VALID) {
             const registered = await this.send('Page.addScriptToEvaluateOnNewDocument', { source: MOUNT_BOOT_SOURCE })
               .catch((err) => {
@@ -4592,6 +8201,8 @@ class CdpSession {
           void handleSkillsRequest(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXOpenUrl') {
           openExternalUrl(msg.params?.payload);
+        } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__antigravityXContextAction') {
+          void handleContextActionRequest(this, msg.params?.payload);
         } else if (msg.method === 'Runtime.executionContextsCleared') {
           // 页面重载/导航后上下文被清空：常驻脚本会在新文档上自动挂载，
           // 这里只做一次延迟探测补齐（覆盖宿主没走到 document-start 的极端情况）。
@@ -4674,6 +8285,22 @@ class CdpSession {
     }).catch(() => {});
   }
 
+  async pushLocalApps(payload) {
+    if (!this.ready || !payload) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXLocalApps?.(${JSON.stringify(payload)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
+  async pushContextActionResult(result) {
+    if (!this.ready || !result) return;
+    await this.send('Runtime.evaluate', {
+      expression: `window.__antigravityXContextActionResult?.(${JSON.stringify(result)})`,
+      returnByValue: true
+    }).catch(() => {});
+  }
+
   // 幂等挂载：前端脚本自带版本守卫，重复调用只有第一次真正挂载，
   // 挂载后立刻补推一次设置/模型/额度，避免重载后卡片空窗到下一个 20s 刷新。
   mount(reason = 'manual') {
@@ -4727,6 +8354,13 @@ class CdpSession {
 
   async pushPayload() {
     await this.pushSettings();
+    if (!latestWorkspaces.list.length) {
+      await Promise.race([
+        fetchWorkspaceMap().catch(() => null),
+        new Promise((r) => setTimeout(r, 600))
+      ]);
+    }
+    await this.pushLocalApps(getPublicLocalAppsPayload());
     if (latestModels.length) await this.pushModels(latestModels);
     if (latestQuota) await this.pushQuota(latestQuota);
   }
@@ -4750,30 +8384,44 @@ class CdpSession {
 
 // Antigravity 的输入框是 Lexical 编辑器：改 DOM/execCommand 会被它回滚，
 // 只有走 CDP 的原生输入通道（selectAll 命令 + Input.insertText）才会被它接受。
-const COMPOSER_LOOKUP = `(() => {
-  const box = document.querySelector('[data-testid="agent-input-box"]');
-  if (!box) return null;
-  const editor = box.matches('textarea, [contenteditable="true"], [role="textbox"]')
-    ? box
-    : box.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
-  return editor || null;
-})()`;
+function buildComposerLookupExpr(composerId = '') {
+  const idJson = JSON.stringify(String(composerId || ''));
+  return `(() => {
+    const targetId = ${idJson};
+    const box = (targetId && document.querySelector('[data-agx-composer-id=' + JSON.stringify(targetId) + ']'))
+      || document.querySelector('[data-testid="agent-input-box"]');
+    if (!box) return null;
+    const editor = box.matches('textarea, [contenteditable="true"], [role="textbox"]')
+      ? box
+      : box.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
+    return editor || null;
+  })()`;
+}
 
-const COMPOSER_FOCUS_EXPR = `(() => {
-  const editor = ${COMPOSER_LOOKUP};
-  if (!editor) return null;
-  editor.focus();
-  return editor.tagName;
-})()`;
+function buildComposerFocusExpr(composerId = '') {
+  return `(() => {
+    const editor = ${buildComposerLookupExpr(composerId)};
+    if (!editor) return null;
+    editor.focus();
+    return editor.tagName;
+  })()`;
+}
 
-const COMPOSER_READ_EXPR = `(() => {
-  const editor = ${COMPOSER_LOOKUP};
-  if (!editor) return '';
-  return editor.tagName === 'TEXTAREA' ? (editor.value || '') : (editor.innerText || '');
-})()`;
+function buildComposerReadExpr(composerId = '') {
+  return `(() => {
+    const editor = ${buildComposerLookupExpr(composerId)};
+    if (!editor) return '';
+    return editor.tagName === 'TEXTAREA' ? (editor.value || '') : (editor.innerText || '');
+  })()`;
+}
 
 function normalizeComposerText(value) {
-  return String(value || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
+  return String(value || '')
+    .replace(/\r/g, '')
+    .replace(/[\u00a0 \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
 }
 
 function hashComposerText(text) {
@@ -4803,14 +8451,66 @@ function claimComposerRequest(text) {
   return claimScopedRequest('composer-request.json', text, 2000);
 }
 
-async function writeComposerText(session, text) {
-  const tag = (await session.send('Runtime.evaluate', { expression: COMPOSER_FOCUS_EXPR, returnByValue: true }).catch(() => null))?.result?.value;
+async function writeComposerText(session, text, composerId = '', options = {}) {
+  const lookupExpr = buildComposerLookupExpr(composerId);
+  const preferLexical = options.preferLexical !== false;
+
+  if (preferLexical) {
+    // 优先走 Lexical 运行时原子更新：不依赖窗口焦点或键鼠时序，完整清空旧节点并写入多行文本
+    const lexRes = (await session.send('Runtime.evaluate', {
+      expression: `(() => {
+        const editor = ${lookupExpr};
+        if (!editor) return { ok: false, reason: 'not-found' };
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+          return { ok: false, reason: 'native-input' };
+        }
+        const lex = editor.__lexicalEditor;
+        if (!lex || typeof lex.update !== 'function') {
+          return { ok: false, reason: 'no-lexical' };
+        }
+        let innerErr = '';
+        try {
+          lex.update(() => {
+            const state = lex._pendingEditorState || lex.getEditorState?.();
+            const root = state?._nodeMap?.get?.('root');
+            if (!root || typeof root.clear !== 'function') {
+              innerErr = 'no-root';
+              return;
+            }
+            const writableRoot = root.clear();
+            const sel = writableRoot.select(0, 0);
+            if (!sel || typeof sel.insertRawText !== 'function') {
+              innerErr = 'no-insertRawText';
+              return;
+            }
+            sel.insertRawText(${JSON.stringify(text)});
+          }, { discrete: true });
+          if (innerErr) return { ok: false, reason: innerErr };
+          if (document.hasFocus() && !document.querySelector('[role="dialog"]')) {
+            try { editor.focus(); } catch {}
+          }
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, reason: err?.message || String(err) };
+        }
+      })()`,
+      returnByValue: true
+    }).catch((err) => ({ result: { value: { ok: false, reason: err?.message || String(err) } } })))?.result?.value;
+
+    if (lexRes?.ok) return null;
+    if (lexRes?.reason === 'not-found') return 'composer not found';
+    if (lexRes?.reason && lexRes.reason !== 'no-lexical' && lexRes.reason !== 'native-input') {
+      logLine(`enhance: lexical direct write failed (${lexRes.reason}), fallback to CDP input`);
+    }
+  }
+
+  const tag = (await session.send('Runtime.evaluate', { expression: buildComposerFocusExpr(composerId), returnByValue: true }).catch(() => null))?.result?.value;
   if (!tag) return 'composer not found';
 
   if (tag === 'TEXTAREA' || tag === 'INPUT') {
     await session.send('Runtime.evaluate', {
       expression: `(() => {
-        const editor = ${COMPOSER_LOOKUP};
+        const editor = ${lookupExpr};
         if (!editor) return false;
         const proto = editor.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -4820,61 +8520,71 @@ async function writeComposerText(session, text) {
         return true;
       })()`,
       returnByValue: true
-    }).catch(() => {});
+    }).catch((err) => logLine(`enhance: native input write failed: ${err?.message || err}`));
     return null;
   }
 
-  // Lexical 只认真实输入事件，而且必须先让它在原生点击里重建焦点/选区，
-  // 否则 commands:['selectAll'] 只会选中局部（实测会把中间一段替换掉）。
+  // CDP 原生输入兜底通道：先让 Lexical 在原生点击中重建焦点/选区
+  const logCdpErr = (step) => (err) => logLine(`enhance: CDP ${step} failed: ${err?.message || err}`);
   const rect = (await session.send('Runtime.evaluate', {
-    expression: `(() => { const editor = ${COMPOSER_LOOKUP}; if (!editor) return null; const r = editor.getBoundingClientRect(); return JSON.stringify({ x: r.x + r.width / 2, y: r.y + Math.min(r.height / 2, 20) }); })()`,
+    expression: `(() => { const editor = ${lookupExpr}; if (!editor) return null; const r = editor.getBoundingClientRect(); return JSON.stringify({ x: r.x + r.width / 2, y: r.y + Math.min(r.height / 2, 20) }); })()`,
     returnByValue: true
   }).catch(() => null))?.result?.value;
   if (rect) {
     const point = JSON.parse(rect);
-    await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 1 }).catch(() => {});
-    await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 0 }).catch(() => {});
-    // 等 Lexical 自己处理完这次原生点击、重建选区后再发按键，否则 selectAll 只作用于旧选区
+    await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 1 }).catch(logCdpErr('mousePressed'));
+    await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1, buttons: 0 }).catch(logCdpErr('mouseReleased'));
     await new Promise((resolve) => setTimeout(resolve, 180));
   }
 
   const modifier = process.platform === 'darwin' ? 4 : 2;
-  await session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier, commands: ['selectAll'] }).catch(() => {});
-  await session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }).catch(() => {});
-  await session.send('Input.insertText', { text }).catch(() => {});
+  await session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier, commands: ['selectAll'] }).catch(logCdpErr('selectAll keyDown'));
+  await session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: modifier }).catch(logCdpErr('selectAll keyUp'));
+  // macOS Electron Lexical 在 SELECT_ALL_COMMAND 后会把 isInsertTextAfterHandledSelectionCommand 置 true 并用 setTimeout(0) 清除；
+  // 必须跨过该宏任务再发 Input.insertText，否则 beforeinput 会把整段文本直接 preventDefault 吞掉
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await session.send('Input.insertText', { text }).catch(logCdpErr('insertText'));
+  await new Promise((resolve) => setTimeout(resolve, 40));
   return null;
 }
 
 async function applyComposerText(session, payload, options = {}) {
   const notifyResult = options.notifyComposerResult !== false;
   let text = '';
+  let composerId = '';
   try {
-    text = String(JSON.parse(String(payload || '')).text ?? '');
+    const parsed = JSON.parse(String(payload || ''));
+    text = String(parsed.text ?? '');
+    composerId = String(parsed.composerId || '').trim();
   } catch {
     text = '';
+    composerId = '';
   }
   const reply = async (ok) => {
     if (!notifyResult) return;
-    await session.send('Runtime.evaluate', { expression: `window.__antigravityXComposerTextResult?.(${ok ? 'true' : 'false'})`, returnByValue: true }).catch(() => {});
+    await session.send('Runtime.evaluate', {
+      expression: `window.__antigravityXComposerTextResult?.(${ok ? 'true' : 'false'}, ${JSON.stringify(composerId)})`,
+      returnByValue: true
+    }).catch(() => {});
   };
   if (!text) {
     logLine('enhance: empty text');
     await reply(false);
     return false;
   }
-  if (!claimComposerRequest(text)) {
+  if (!claimComposerRequest(`${composerId}:${text}`)) {
     logLine('enhance: duplicate request from another sidecar instance, skipped');
     return true;
   }
 
   const expected = normalizeComposerText(text);
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const error = await writeComposerText(session, text);
+    const error = await writeComposerText(session, text, composerId, { preferLexical: attempt === 1 });
     if (error) {
       logLine(`enhance: ${error}`);
       break;
     }
-    const actual = normalizeComposerText((await session.send('Runtime.evaluate', { expression: COMPOSER_READ_EXPR, returnByValue: true }).catch(() => null))?.result?.value || '');
+    const actual = normalizeComposerText((await session.send('Runtime.evaluate', { expression: buildComposerReadExpr(composerId), returnByValue: true }).catch(() => null))?.result?.value || '');
     if (actual === expected) {
       await reply(true);
       return true;
@@ -4898,8 +8608,9 @@ async function handleEnhancePromptRequest(session, payload) {
   const modelId = String(req?.modelId || 'auto').trim();
   const conversationId = String(req?.conversationId || '').trim();
   const projectId = String(req?.projectId || '').trim();
+  const composerId = String(req?.composerId || '').trim();
   if (!requestId || !text) {
-    await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+    await session.pushEnhanceResult({ ok: false, requestId, composerId, reason: 'model' });
     return;
   }
   if (!claimScopedRequest('enhance-request.json', requestId, 15000)) {
@@ -4918,7 +8629,7 @@ async function handleEnhancePromptRequest(session, payload) {
     const projectCtx = buildProjectContext(wsInfo.workspaceDir, text);
     const convCtx = buildConversationContext(conversationId, wsInfo.workspaceDir, wsInfo.title);
     const fullPrompt = buildEnhanceUserPrompt(text, projectCtx, convCtx);
-    logLine(`enhance: model=${chosen.id}, proj=${projectCtx.length}c, conv=${convCtx.length}c`);
+    logLine(`enhance: model=${chosen.id}, proj=${projectCtx.length}c, conv=${convCtx.length}c, box=${composerId || 'default'}`);
 
     const data = await callLanguageServer('GetModelResponse', {
       prompt: fullPrompt,
@@ -4928,7 +8639,7 @@ async function handleEnhancePromptRequest(session, payload) {
     const enhanced = cleanEnhancedOutput(data?.response);
     if (!enhanced) {
       logLine(`enhance: empty model response from ${chosen.id}`);
-      await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+      await session.pushEnhanceResult({ ok: false, requestId, composerId, reason: 'model' });
       return;
     }
 
@@ -4942,24 +8653,24 @@ async function handleEnhancePromptRequest(session, payload) {
       return;
     }
     const liveComposer = (await session.send('Runtime.evaluate', {
-      expression: COMPOSER_READ_EXPR,
+      expression: buildComposerReadExpr(composerId),
       returnByValue: true
     }).catch(() => null))?.result?.value;
     if (typeof liveComposer === 'string' && normalizeComposerText(liveComposer) !== normalizeComposerText(text)) {
       logLine(`enhance: composer edited while loading (${requestId}), skip overwrite`);
-      await session.pushEnhanceResult({ ok: false, requestId, reason: 'stale' });
+      await session.pushEnhanceResult({ ok: false, requestId, composerId, reason: 'stale' });
       return;
     }
 
-    const wrote = await applyComposerText(session, JSON.stringify({ text: enhanced }), { notifyComposerResult: false });
+    const wrote = await applyComposerText(session, JSON.stringify({ text: enhanced, composerId }), { notifyComposerResult: false });
     if (!wrote) {
-      await session.pushEnhanceResult({ ok: false, requestId, reason: 'composer' });
+      await session.pushEnhanceResult({ ok: false, requestId, composerId, reason: 'composer' });
       return;
     }
-    await session.pushEnhanceResult({ ok: true, requestId, original: text, enhanced, modelId: chosen.id });
+    await session.pushEnhanceResult({ ok: true, requestId, composerId, original: text, enhanced, modelId: chosen.id });
   } catch (err) {
     logLine(`enhance model failed: ${err?.message || err}`);
-    await session.pushEnhanceResult({ ok: false, requestId, reason: 'model' });
+    await session.pushEnhanceResult({ ok: false, requestId, composerId, reason: 'model' });
   }
 }
 
@@ -5011,6 +8722,393 @@ function openExternalUrl(rawUrl) {
   }
 }
 
+// --- 右键扩展增强：本机应用扫描、路径/URL 校验与外部打开 ---
+const LOCAL_APP_CACHE_MS = 60_000;
+let localAppsCache = { at: 0, platform: process.platform, apps: [] };
+const discoveredAppsById = new Map();
+
+const MAC_APP_SPECS = [
+  // 开发软件与编辑器
+  { id: 'vscode', name: 'VS Code', bundles: ['Visual Studio Code.app'], cliRel: ['Contents/Resources/app/bin/code'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+  { id: 'vscode-insiders', name: 'VS Code Insiders', bundles: ['Visual Studio Code - Insiders.app'], cliRel: ['Contents/Resources/app/bin/code-insiders'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+  { id: 'cursor', name: 'Cursor', bundles: ['Cursor.app'], cliRel: ['Contents/Resources/app/bin/cursor'], cliStyle: 'goto', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'] },
+  { id: 'windsurf', name: 'Windsurf', bundles: ['Windsurf.app'], cliRel: ['Contents/Resources/app/bin/windsurf'], cliStyle: 'goto', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'] },
+  { id: 'trae', name: 'Trae', bundles: ['Trae.app'], cliRel: ['Contents/Resources/app/bin/trae'], cliStyle: 'goto', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'] },
+  { id: 'zed', name: 'Zed', bundles: ['Zed.app'], cliRel: ['Contents/MacOS/cli'], cliStyle: 'colon', category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'rust', 'general'] },
+  { id: 'xcode', name: 'Xcode', bundles: ['Xcode.app'], category: 'ide', iconKey: 'xcode', tags: ['apple', 'swift', 'objc', 'c', 'code'] },
+  { id: 'android-studio', name: 'Android Studio', bundles: ['Android Studio.app', 'Android Studio Preview.app'], category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'gradle', 'code'] },
+  { id: 'deveco-studio', name: 'DevEco Studio', bundles: ['DevEco-Studio.app', 'DevEco Studio.app'], category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'] },
+  { id: 'webstorm', name: 'WebStorm', bundles: ['WebStorm.app'], category: 'ide', iconKey: 'jetbrains', tags: ['web', 'js', 'ts', 'code'] },
+  { id: 'idea', name: 'IntelliJ IDEA', bundles: ['IntelliJ IDEA.app', 'IntelliJ IDEA Ultimate.app', 'IntelliJ IDEA CE.app'], category: 'ide', iconKey: 'jetbrains', tags: ['java', 'kotlin', 'android', 'code'] },
+  { id: 'pycharm', name: 'PyCharm', bundles: ['PyCharm.app', 'PyCharm CE.app'], category: 'ide', iconKey: 'jetbrains', tags: ['python', 'code'] },
+  { id: 'goland', name: 'GoLand', bundles: ['GoLand.app'], category: 'ide', iconKey: 'jetbrains', tags: ['go', 'code'] },
+  { id: 'rustrover', name: 'RustRover', bundles: ['RustRover.app'], category: 'ide', iconKey: 'jetbrains', tags: ['rust', 'code'] },
+  { id: 'clion', name: 'CLion', bundles: ['CLion.app'], category: 'ide', iconKey: 'jetbrains', tags: ['c', 'cpp', 'code'] },
+  { id: 'phpstorm', name: 'PhpStorm', bundles: ['PhpStorm.app'], category: 'ide', iconKey: 'jetbrains', tags: ['php', 'web', 'code'] },
+  { id: 'rider', name: 'Rider', bundles: ['Rider.app'], category: 'ide', iconKey: 'jetbrains', tags: ['dotnet', 'csharp', 'code'] },
+  { id: 'fleet', name: 'Fleet', bundles: ['Fleet.app'], category: 'ide', iconKey: 'jetbrains', tags: ['code', 'general'] },
+  { id: 'sublime', name: 'Sublime Text', bundles: ['Sublime Text.app'], cliRel: ['Contents/SharedSupport/bin/subl'], cliStyle: 'colon', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'] },
+  { id: 'nova', name: 'Nova', bundles: ['Nova.app'], category: 'ide', iconKey: 'editor', tags: ['web', 'code'] },
+  { id: 'coteditor', name: 'CotEditor', bundles: ['CotEditor.app'], category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
+  { id: 'bbedit', name: 'BBEdit', bundles: ['BBEdit.app'], category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
+  { id: 'typora', name: 'Typora', bundles: ['Typora.app'], category: 'ide', iconKey: 'markdown', tags: ['markdown'] },
+  { id: 'obsidian', name: 'Obsidian', bundles: ['Obsidian.app'], category: 'ide', iconKey: 'obsidian', tags: ['markdown'] },
+  { id: 'textedit', name: 'TextEdit', bundles: ['TextEdit.app'], category: 'ide', iconKey: 'textedit', tags: ['text', 'fallback'] },
+  // 浏览器
+  { id: 'safari', name: 'Safari', bundles: ['Safari.app'], category: 'browser', iconKey: 'safari', tags: ['browser'] },
+  { id: 'chrome', name: 'Google Chrome', bundles: ['Google Chrome.app'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
+  { id: 'edge', name: 'Microsoft Edge', bundles: ['Microsoft Edge.app'], category: 'browser', iconKey: 'edge', tags: ['browser'] },
+  { id: 'arc', name: 'Arc', bundles: ['Arc.app'], category: 'browser', iconKey: 'arc', tags: ['browser'] },
+  { id: 'firefox', name: 'Firefox', bundles: ['Firefox.app', 'Firefox Developer Edition.app'], category: 'browser', iconKey: 'firefox', tags: ['browser'] },
+  { id: 'brave', name: 'Brave', bundles: ['Brave Browser.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'dia', name: 'Dia', bundles: ['Dia.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'zen', name: 'Zen Browser', bundles: ['Zen Browser.app', 'Zen.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'vivaldi', name: 'Vivaldi', bundles: ['Vivaldi.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'opera', name: 'Opera', bundles: ['Opera.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'orion', name: 'Orion', bundles: ['Orion.app'], category: 'browser', iconKey: 'browser', tags: ['browser'] },
+  { id: 'chromium', name: 'Chromium', bundles: ['Chromium.app'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
+  // 终端
+  { id: 'ghostty', name: 'Ghostty', bundles: ['Ghostty.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'warp', name: 'Warp', bundles: ['Warp.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'iterm', name: 'iTerm', bundles: ['iTerm.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'wezterm', name: 'WezTerm', bundles: ['WezTerm.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'kitty', name: 'kitty', bundles: ['kitty.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'alacritty', name: 'Alacritty', bundles: ['Alacritty.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  { id: 'terminal', name: 'Terminal', bundles: ['Terminal.app'], category: 'terminal', iconKey: 'terminal', tags: ['terminal'] },
+  // 预览 / 办公 / 媒体
+  { id: 'preview', name: 'Preview', bundles: ['Preview.app'], category: 'viewer', iconKey: 'preview', tags: ['image', 'pdf'] },
+  { id: 'wps', name: 'WPS Office', bundles: ['wpsoffice.app', 'WPS Office.app'], category: 'office', iconKey: 'office', tags: ['office', 'word', 'excel', 'ppt', 'pdf'] },
+  { id: 'ms-word', name: 'Microsoft Word', bundles: ['Microsoft Word.app'], category: 'office', iconKey: 'word', tags: ['word'] },
+  { id: 'ms-excel', name: 'Microsoft Excel', bundles: ['Microsoft Excel.app'], category: 'office', iconKey: 'excel', tags: ['excel'] },
+  { id: 'ms-ppt', name: 'Microsoft PowerPoint', bundles: ['Microsoft PowerPoint.app'], category: 'office', iconKey: 'ppt', tags: ['ppt'] },
+  { id: 'pages', name: 'Pages', bundles: ['Pages.app'], category: 'office', iconKey: 'word', tags: ['word'] },
+  { id: 'numbers', name: 'Numbers', bundles: ['Numbers.app'], category: 'office', iconKey: 'excel', tags: ['excel'] },
+  { id: 'keynote', name: 'Keynote', bundles: ['Keynote.app'], category: 'office', iconKey: 'ppt', tags: ['ppt'] },
+  { id: 'iina', name: 'IINA', bundles: ['IINA.app'], category: 'media', iconKey: 'media', tags: ['media'] },
+  { id: 'vlc', name: 'VLC', bundles: ['VLC.app'], category: 'media', iconKey: 'media', tags: ['media'] },
+  { id: 'quicktime', name: 'QuickTime Player', bundles: ['QuickTime Player.app'], category: 'media', iconKey: 'media', tags: ['media'] }
+];
+
+function scanMacBundles() {
+  const home = homedir();
+  const roots = [
+    '/Applications',
+    join(home, 'Applications'),
+    '/System/Applications',
+    '/System/Cryptexes/App/System/Applications',
+    '/System/Applications/Utilities',
+    join(home, 'Applications', 'JetBrains Toolbox')
+  ];
+  const found = new Map();
+  const recordBundle = (name, fullPath) => {
+    const key = name.toLowerCase();
+    // 跳过当前宿主 Antigravity.app 以及未在字典中或未完成安装的临时包
+    if (key === 'antigravity.app' || found.has(key)) return;
+    if (existsSync(fullPath)) found.set(key, fullPath);
+  };
+  const scanDir = (dir, allowNestedDirs) => {
+    if (!dir || !existsSync(dir)) return;
+    for (const ent of safeReaddir(dir)) {
+      if (!ent.name || ent.name.startsWith('.')) continue;
+      const fullPath = join(dir, ent.name);
+      if (ent.name.endsWith('.app')) {
+        if (ent.isDirectory() || ent.isSymbolicLink()) recordBundle(ent.name, fullPath);
+      } else if (allowNestedDirs && ent.isDirectory()) {
+        scanDir(fullPath, false);
+      }
+    }
+  };
+  for (const root of roots) scanDir(root, true);
+
+  const apps = [];
+  for (const spec of MAC_APP_SPECS) {
+    let matchedPath = '';
+    for (const bundleName of spec.bundles) {
+      const hit = found.get(bundleName.toLowerCase());
+      if (hit) {
+        matchedPath = hit;
+        break;
+      }
+    }
+    if (!matchedPath) continue;
+    let cliBin = '';
+    if (Array.isArray(spec.cliRel)) {
+      for (const rel of spec.cliRel) {
+        const cand = join(matchedPath, rel);
+        if (existsSync(cand)) {
+          cliBin = cand;
+          break;
+        }
+      }
+    }
+    apps.push({
+      id: spec.id,
+      name: spec.name,
+      category: spec.category,
+      iconKey: spec.iconKey,
+      tags: spec.tags,
+      path: matchedPath,
+      cliBin,
+      cliStyle: spec.cliStyle || ''
+    });
+  }
+  return apps;
+}
+
+function scanWinApps() {
+  const localApp = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const specs = [
+    { id: 'vscode', name: 'VS Code', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Microsoft VS Code', 'Code.exe'), join(pf, 'Microsoft VS Code', 'Code.exe')] },
+    { id: 'cursor', name: 'Cursor', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'cursor', 'Cursor.exe')] },
+    { id: 'windsurf', name: 'Windsurf', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Windsurf', 'Windsurf.exe')] },
+    { id: 'trae', name: 'Trae', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Trae', 'Trae.exe')] },
+    { id: 'android-studio', name: 'Android Studio', category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'code'], paths: [join(pf, 'Android', 'Android Studio', 'bin', 'studio64.exe')] },
+    { id: 'deveco-studio', name: 'DevEco Studio', category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'], paths: [join(pf, 'Huawei', 'DevEco Studio', 'bin', 'devecostudio64.exe')] },
+    { id: 'sublime', name: 'Sublime Text', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'], paths: [join(pf, 'Sublime Text', 'sublime_text.exe'), join(pf, 'Sublime Text 3', 'sublime_text.exe')] },
+    { id: 'notepadpp', name: 'Notepad++', category: 'ide', iconKey: 'editor', tags: ['text', 'code', 'fallback'], paths: [join(pf, 'Notepad++', 'notepad++.exe'), join(pf86, 'Notepad++', 'notepad++.exe')] },
+    { id: 'edge', name: 'Microsoft Edge', category: 'browser', iconKey: 'edge', tags: ['browser'], paths: [join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe')] },
+    { id: 'chrome', name: 'Google Chrome', category: 'browser', iconKey: 'chrome', tags: ['browser'], paths: [join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'), join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'), join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe')] },
+    { id: 'firefox', name: 'Firefox', category: 'browser', iconKey: 'firefox', tags: ['browser'], paths: [join(pf, 'Mozilla Firefox', 'firefox.exe'), join(pf86, 'Mozilla Firefox', 'firefox.exe')] },
+    { id: 'brave', name: 'Brave', category: 'browser', iconKey: 'browser', tags: ['browser'], paths: [join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'), join(localApp, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')] },
+    { id: 'arc', name: 'Arc', category: 'browser', iconKey: 'arc', tags: ['browser'], paths: [join(localApp, 'Microsoft', 'WindowsApps', 'Arc.exe')] },
+    { id: 'opera', name: 'Opera', category: 'browser', iconKey: 'browser', tags: ['browser'], paths: [join(localApp, 'Programs', 'Opera', 'opera.exe')] },
+    { id: 'wt', name: 'Windows Terminal', category: 'terminal', iconKey: 'terminal', tags: ['terminal'], paths: [join(localApp, 'Microsoft', 'WindowsApps', 'wt.exe')] }
+  ];
+  const apps = [];
+  for (const spec of specs) {
+    const hit = spec.paths.find(p => existsSync(p));
+    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: '' });
+  }
+  return apps;
+}
+
+function scanLinuxApps() {
+  const dirs = ['/usr/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), '/snap/bin'];
+  const specs = [
+    { id: 'vscode', name: 'VS Code', bins: ['code'], category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+    { id: 'cursor', name: 'Cursor', bins: ['cursor'], category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'] },
+    { id: 'zed', name: 'Zed', bins: ['zed', 'zeditor'], category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'general'] },
+    { id: 'chrome', name: 'Google Chrome', bins: ['google-chrome', 'google-chrome-stable'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
+    { id: 'chromium', name: 'Chromium', bins: ['chromium', 'chromium-browser'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
+    { id: 'firefox', name: 'Firefox', bins: ['firefox'], category: 'browser', iconKey: 'firefox', tags: ['browser'] },
+    { id: 'edge', name: 'Microsoft Edge', bins: ['microsoft-edge', 'microsoft-edge-stable'], category: 'browser', iconKey: 'edge', tags: ['browser'] }
+  ];
+  const apps = [];
+  for (const spec of specs) {
+    let hit = '';
+    for (const bin of spec.bins) {
+      for (const dir of dirs) {
+        const cand = join(dir, bin);
+        if (existsSync(cand)) { hit = cand; break; }
+      }
+      if (hit) break;
+    }
+    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: '' });
+  }
+  return apps;
+}
+
+function discoverLocalApps(force = false) {
+  const now = Date.now();
+  if (!force && localAppsCache.at && now - localAppsCache.at < LOCAL_APP_CACHE_MS) {
+    return localAppsCache;
+  }
+  let apps = [];
+  try {
+    if (process.platform === 'darwin') apps = scanMacBundles();
+    else if (process.platform === 'win32') apps = scanWinApps();
+    else apps = scanLinuxApps();
+  } catch (err) {
+    logLine(`discoverLocalApps failed: ${err?.message || err}`);
+    apps = [];
+  }
+  discoveredAppsById.clear();
+  for (const app of apps) discoveredAppsById.set(app.id, app);
+  localAppsCache = { at: now, platform: process.platform, apps };
+  return localAppsCache;
+}
+
+function getPublicLocalAppsPayload(force = false) {
+  const { platform, apps } = discoverLocalApps(force);
+  return {
+    platform,
+    apps: apps.map(({ id, name, category, iconKey, tags }) => ({ id, name, category, iconKey, tags })),
+    workspaces: latestWorkspaces
+  };
+}
+
+function sanitizeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  } catch {}
+  return '';
+}
+
+function sanitizeLocalPath(raw) {
+  let str = String(raw || '').trim();
+  if (!str || str.includes('\0')) return null;
+  if (/^file:\/\//i.test(str)) {
+    str = str.split('#')[0];
+    str = safeFileUrlToPath(str);
+  } else if (str.startsWith('~/')) {
+    str = join(homedir(), str.slice(2));
+  }
+  if (!str || str.includes('\0')) return null;
+  if (!existsSync(str)) return { missing: true, path: str };
+  try {
+    const st = statSync(str);
+    return { missing: false, path: str, isDir: st.isDirectory(), ext: extname(str).toLowerCase() };
+  } catch {
+    return { missing: true, path: str };
+  }
+}
+
+function spawnDetached(bin, args, winHide = true) {
+  const opts = { detached: true, stdio: 'ignore' };
+  if (process.platform === 'win32' && winHide) opts.windowsHide = true;
+  const child = spawn(bin, args, opts);
+  child.once('error', (err) => logLine(`context spawn error (${bin}): ${err?.message || err}`));
+  child.unref?.();
+}
+
+async function handleContextActionRequest(session, payload) {
+  let req = {};
+  try {
+    req = JSON.parse(String(payload || '')) || {};
+  } catch {
+    return;
+  }
+  const requestId = String(req.requestId || '').trim();
+  const action = String(req.action || '').trim();
+  const appId = String(req.appId || '').trim();
+  const targetType = String(req.targetType || '').trim();
+  const targetRaw = String(req.target || '').trim();
+  const line = Number.isFinite(Number(req.line)) && Number(req.line) > 0 ? Math.floor(Number(req.line)) : 0;
+  const openDir = req.openDir === true;
+
+  if (action === 'refreshApps') {
+    await fetchWorkspaceMap().catch(() => null);
+    const publicPayload = getPublicLocalAppsPayload(true);
+    await session.pushLocalApps(publicPayload);
+    for (const s of sessions.values()) {
+      if (s !== session) void s.pushLocalApps(publicPayload);
+    }
+    return;
+  }
+
+  const dedupKey = requestId ? `req:${requestId}` : `${action}:${appId}:${targetRaw}`;
+  if (!claimScopedRequest('context-action.json', dedupKey, 1500)) return;
+
+  const fail = (reason) => session.pushContextActionResult({ ok: false, requestId, action, reason });
+  const succeed = () => session.pushContextActionResult({ ok: true, requestId, action });
+
+  let safeTarget = '';
+  let localInfo = null;
+  if (targetType === 'url') {
+    safeTarget = sanitizeHttpUrl(targetRaw);
+    if (!safeTarget) {
+      logLine(`context-action invalid url: ${targetRaw}`);
+      await fail('invalid-target');
+      return;
+    }
+  } else if (targetType === 'file') {
+    localInfo = sanitizeLocalPath(targetRaw);
+    if (!localInfo || localInfo.missing) {
+      logLine(`context-action file not found: ${localInfo?.path || targetRaw}`);
+      await fail('not-found');
+      return;
+    }
+    safeTarget = localInfo.path;
+  } else {
+    await fail('invalid-target');
+    return;
+  }
+
+  try {
+    if (action === 'openWithApp') {
+      discoverLocalApps(false);
+      const app = discoveredAppsById.get(appId);
+      if (!app || !existsSync(app.path)) {
+        logLine(`context-action app not found: ${appId}`);
+        await fail('app-not-found');
+        return;
+      }
+      if (targetType === 'url' && app.category !== 'browser') {
+        await fail('invalid-app');
+        return;
+      }
+      if (process.platform === 'darwin') {
+        if (targetType === 'file' && !localInfo.isDir && line > 0 && app.cliBin && existsSync(app.cliBin)) {
+          const cliArgs = app.cliStyle === 'goto' ? ['-g', `${safeTarget}:${line}`] : [`${safeTarget}:${line}`];
+          spawnDetached(app.cliBin, cliArgs);
+        } else {
+          spawnDetached('open', ['-a', app.path, safeTarget]);
+        }
+      } else {
+        spawnDetached(app.path, [safeTarget]);
+      }
+      await succeed();
+      return;
+    }
+
+    if (action === 'openDefault') {
+      if (process.platform === 'darwin') spawnDetached('open', [safeTarget]);
+      else if (process.platform === 'win32') spawnDetached('rundll32', ['url.dll,FileProtocolHandler', safeTarget]);
+      else spawnDetached('xdg-open', [safeTarget]);
+      await succeed();
+      return;
+    }
+
+    if (action === 'revealInFinder') {
+      if (targetType !== 'file') {
+        await fail('invalid-target');
+        return;
+      }
+      if (process.platform === 'darwin') {
+        spawnDetached('open', openDir && localInfo.isDir ? [safeTarget] : ['-R', safeTarget]);
+      } else if (process.platform === 'win32') {
+        spawnDetached('explorer', openDir && localInfo.isDir ? [safeTarget] : [`/select,${safeTarget}`], false);
+      } else {
+        spawnDetached('xdg-open', [localInfo.isDir ? safeTarget : dirname(safeTarget)]);
+      }
+      await succeed();
+      return;
+    }
+
+    if (action === 'openInTerminal') {
+      if (targetType !== 'file') {
+        await fail('invalid-target');
+        return;
+      }
+      const targetDir = localInfo.isDir ? safeTarget : dirname(safeTarget);
+      discoverLocalApps(false);
+      const termApp = appId ? discoveredAppsById.get(appId) : null;
+      if (process.platform === 'darwin') {
+        const appTarget = termApp && termApp.category === 'terminal' && existsSync(termApp.path) ? termApp.path : 'Terminal';
+        spawnDetached('open', ['-a', appTarget, targetDir]);
+      } else if (process.platform === 'win32') {
+        if (termApp && termApp.category === 'terminal' && existsSync(termApp.path)) {
+          spawnDetached(termApp.path, ['-d', targetDir]);
+        } else {
+          spawnDetached('cmd', ['/c', 'start', '', '/D', targetDir, 'cmd']);
+        }
+      } else {
+        spawnDetached('xdg-open', [targetDir]);
+      }
+      await succeed();
+      return;
+    }
+
+    await fail('unknown-action');
+  } catch (err) {
+    logLine(`context-action ${action} failed: ${err?.message || err}`);
+    await fail('open-failed');
+  }
+}
+
 async function handleUpdateRequest(kind, session) {
   try {
     const info = await checkForUpdate();
@@ -5034,10 +9132,12 @@ let refreshing = false;
 async function refreshAndBroadcast() {
   if (refreshing) return;
   refreshing = true;
+  const prevWsSig = lastWorkspacesSig;
   try {
     const [quota, models] = await Promise.all([
       fetchAllQuotas(),
-      fetchAvailableModels().catch(() => latestModels)
+      fetchAvailableModels().catch(() => latestModels),
+      fetchWorkspaceMap().catch(() => null)
     ]);
     latestQuota = quota;
     if (Array.isArray(models) && models.length) latestModels = models;
@@ -5046,9 +9146,11 @@ async function refreshAndBroadcast() {
   } finally {
     refreshing = false;
   }
+  const wsChanged = lastWorkspacesSig !== prevWsSig;
   for (const session of sessions.values()) {
     await session.pushQuota(latestQuota);
     if (latestModels.length) await session.pushModels(latestModels);
+    if (wsChanged) await session.pushLocalApps(getPublicLocalAppsPayload());
   }
 }
 

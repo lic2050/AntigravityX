@@ -5,6 +5,26 @@
   },
   "releases": [
     {
+      "version": "1.12.0",
+      "date": "2026-12-11",
+      "notes": {
+        "zh": [
+          "模型与思考强度分离：在输入框左下角以独立弹出菜单与行内胶囊分别切换模型和完整英文名思考强度（Minimal / Medium / Extra High 等），支持液态微弹动画、最高档极光流动光效与粒子点阵涟漪扩散，开启时静默打开系统「上下文与配额指示器」",
+          "新增「右键扩展增强」：在对话内容里右键文件胶囊或网页链接时，弹出跟随深浅主题的悬浮菜单，按类型路由至本机开发软件、浏览器、访达/资源管理器或终端，支持复制路径、相对路径（工作区内自动显示）、文件名与链接（Shift + 右键可打开原菜单）",
+          "输入框边框与同源卡片皮肤：新增 5 套渐变色「输入框边框」（紫金 / 星途 / 冰川 / 暮霞 / 赛博，AI 工作流光时自动让位），额度卡片新增同源 5 套背景风格并精简旧风格为素光与极光，优化卡片标题设置按钮与标签对齐",
+          "多输入框与 /btw 侧边对话全面支持：将流光、边框、模型与思考强度分离、增强提示词及 Skill 开关条升级为多输入框独立实例，修复 /btw 流光错位及切换对话时误闪流光、误触粒子动画的问题",
+          "提示词增强视觉与稳定性修复：升级增强/还原矢量图标与自适应底色，修复 macOS 下 Lexical 写入被拦截导致的「写入输入框失败，请重试」问题，兼容 NBSP 与多行校验"
+        ],
+        "en": [
+          "Split Model & Reasoning Picker: Switch models and full-name reasoning tiers (Minimal / Medium / Extra High) via separate spring-animated composer popovers with max-tier ambient glow and dot-matrix ripple; silently enables the native Context & Quota Indicator when turned on",
+          "Context Menu Enhancement: Right-clicking file pills or web links in conversations opens a theme-aware floating menu routed by file type to local IDEs, browsers, Finder/Explorer, terminal, and copy actions including Copy Relative Path inside workspaces (Shift + Right-Click for the native menu)",
+          "Composer Border & Matching Quota Themes: Added 5 gradient Composer Border palettes (Plasma / Stellar / Glacier / Sunset / Cyber) that automatically yield to working glow, added 5 matching Quota Card themes while simplifying legacy themes to Soft Glow and Aurora, and refined card header/tab alignment",
+          "Multi-Composer & /btw Support: Upgraded all composer modules to independent per-composer instances for /btw side conversations, and fixed working glow or X-High ripple false triggers when switching chats",
+          "Prompt Enhancer Reliability & Polish: Upgraded sparkle/undo vector icons with adaptive tinting, fixed macOS Lexical write interception ('Could not update the composer'), and normalized NBSP/newlines during verification"
+        ]
+      }
+    },
+    {
       "version": "1.11.1",
       "date": "2026-12-10",
       "notes": {
