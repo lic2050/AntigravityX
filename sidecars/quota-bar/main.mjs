@@ -6,7 +6,7 @@ import {
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, relative } from 'node:path';
+import { basename, dirname, extname, join, normalize, relative } from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
@@ -228,7 +228,11 @@ const HOST_SETTING_SEEDS = {
   skillBarEnabled: true,
   composerSkills: ['ponytail'],
   contextMenuEnhance: true,
-  customOpenApps: []
+  customOpenApps: [],
+  sessionStatusEnhance: true,
+  pendingAutoClearOnReply: true,
+  pendingPresetNotes: ['待自测', '待确认', '等联调', '稍后跟进'],
+  pendingTasks: {}
 };
 
 function inferCustomAppName(appPath) {
@@ -263,6 +267,41 @@ function normalizeCustomOpenApps(raw) {
     seenIds.add(id);
     out.push({ id, name, path: appPath, target });
   }
+  return out;
+}
+
+function normalizePendingPresetNotes(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || '').trim().slice(0, 48);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function normalizePendingTasks(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const now = Date.now();
+  const entries = [];
+  for (const [rawId, item] of Object.entries(raw)) {
+    const cid = String(rawId || '').trim();
+    if (!cid || cid.length > 128 || /[\0\r\n]/.test(cid)) continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const tag = typeof item.tag === 'string' ? item.tag.trim().slice(0, 40) : '';
+    const note = typeof item.note === 'string' ? item.note.trim().slice(0, 200) : '';
+    const createdAt = Number.isFinite(Number(item.createdAt)) && Number(item.createdAt) > 0 ? Number(item.createdAt) : now;
+    const updatedAt = Number.isFinite(Number(item.updatedAt)) && Number(item.updatedAt) > 0 ? Number(item.updatedAt) : createdAt;
+    const baselineUserInputMs = Number.isFinite(Number(item.baselineUserInputMs)) && Number(item.baselineUserInputMs) >= 0 ? Number(item.baselineUserInputMs) : 0;
+    entries.push([cid, { tag, note, createdAt, updatedAt, baselineUserInputMs }]);
+  }
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  const out = {};
+  for (const [cid, val] of entries.slice(0, 200)) out[cid] = val;
   return out;
 }
 
@@ -1449,10 +1488,15 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
    'antigravity-x-working-beam', 'antigravity-x-composer-border', 'antigravity-x-model-rail-wrap',
    'antigravity-x-model-popover', 'antigravity-x-max-thinking-badge', 'antigravity-x-rail-shockwave',
    'antigravity-x-enhance-btn', 'antigravity-x-enhance-undo', 'antigravity-x-skill-bar',
-   'antigravity-x-context-menu', 'antigravity-x-ctx-toast']
+   'antigravity-x-context-menu', 'antigravity-x-ctx-toast',
+   'antigravity-x-pending-tooltip', 'antigravity-x-pending-popover', 'antigravity-x-pending-menu']
     .forEach((id) => document.getElementById(id)?.remove());
   document.querySelectorAll('[data-agx-owned="true"]').forEach((el) => el.remove());
   document.querySelectorAll('[data-agx-native-model="hidden"]').forEach((el) => el.removeAttribute('data-agx-native-model'));
+  document.querySelectorAll('[data-agx-status], [data-agx-pending]').forEach((el) => {
+    el.removeAttribute('data-agx-status');
+    el.removeAttribute('data-agx-pending');
+  });
 
   const STYLE_ID = 'antigravity-x-widget-style';
   const WIDGET_ID = 'antigravity-x-card';
@@ -1473,6 +1517,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   const RAIL_SHOCKWAVE_ID = 'antigravity-x-rail-shockwave';
   const CONTEXT_MENU_ID = 'antigravity-x-context-menu';
   const CONTEXT_TOAST_ID = 'antigravity-x-ctx-toast';
+  const PENDING_TOOLTIP_ID = 'antigravity-x-pending-tooltip';
+  const PENDING_POPOVER_ID = 'antigravity-x-pending-popover';
+  const PENDING_MENU_ID = 'antigravity-x-pending-menu';
   const CTX_INDICATOR_SYNCED_KEY = 'antigravity-x-ctx-indicator-synced';
   const UPDATE_NOTIFIED_KEY = 'antigravity-x-update-notified-version';
   const UPDATE_CHECKED_KEY = 'antigravity-x-update-checked-at';
@@ -1622,18 +1669,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxDirLabel: '目录',
       ctxBadgeRec: '推荐',
       ctxCustomLabel: '自定义打开方式',
-      ctxCustomDesc: '添加任意本机软件（支持从列表选取、系统弹窗浏览或输入路径），将在右键菜单顶部置顶显示。',
-      ctxCustomAdd: '+ 添加软件',
-      ctxCustomClose: '收起',
-      ctxCustomPick: '选择本地软件…',
+      ctxCustomDesc: '添加任意本机软件，将在右键菜单顶部置顶显示。',
+      ctxCustomPick: '添加软件',
       ctxCustomPicking: '选择中…',
-      ctxCustomPickFailed: '未打开系统选择框，请改用下方搜索或路径添加',
+      ctxCustomPickFailed: '未打开系统选择框，请重试',
       ctxCustomSearchPlaceholder: '搜索本机已安装软件名称或路径…',
       ctxCustomManualTitle: '或填写任意程序路径',
       ctxCustomNamePlaceholder: '显示名称（选填）',
       ctxCustomPathPlaceholder: '/Applications/Typora.app',
       ctxCustomSubmit: '添加',
-      ctxCustomEmpty: '暂未添加自定义软件；点「+ 添加软件」或「选择本地软件…」加入',
+      ctxCustomEmpty: '暂未添加自定义软件；点击「添加软件」加入',
       ctxCustomPickerEmpty: '没有匹配的本机软件',
       ctxCustomPathRequired: '请先填写软件路径',
       ctxCustomPathNotFound: '未找到该路径对应的软件，请检查后重试',
@@ -1641,7 +1686,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxCustomAdded: '已添加到自定义打开方式',
       ctxTargetFile: '文件',
       ctxTargetUrl: '网页',
-      ctxTargetAll: '全部'
+      ctxTargetAll: '全部',
+      sessionStatusLabel: '会话状态高亮与待处理标记',
+      sessionStatusDesc: '为左侧会话列表显示运行中、待确认、已完成及待处理状态色彩与动效，并在主输入框右下角提供待处理标记按钮。',
+      pendingAutoClearLabel: '回复后自动清理待处理标记',
+      pendingAutoClearDescOn: '开启时：用户在当前对话发送新回复后，自动清理该会话的待处理标记。',
+      pendingAutoClearDescOff: '关闭时：待处理标记永不自动清理，需通过按钮或右键菜单手动清理。',
+      pendingPresetLabel: '预设标签备注',
+      pendingPresetDesc: '标记会话为待处理时，弹窗内提供的一键快捷备注标签。',
+      pendingPresetPlaceholder: '输入预设备注标签（如：待自测）…',
+      pendingPresetEmpty: '暂无预设备注；在上方输入并添加',
+      pendingMarkBtnTip: '标记为待处理并添加备注',
+      pendingMarkedBtnTip: '已标记待处理（点击编辑或清理）',
+      pendingPopoverTitle: '待处理备注',
+      pendingPresetsTitle: '快速选择预设',
+      pendingInputPlaceholder: '填写备注内容（选填）…',
+      pendingSaveBtn: '保存',
+      pendingClearBtn: '清理标记',
+      pendingSettingsBtn: '设置',
+      pendingBadgeTitle: '待处理',
+      pendingNoNote: '已标记为待处理（暂无备注）',
+      pendingMenuEdit: '编辑待处理备注',
+      pendingMenuClear: '清理待处理标记',
+      pendingClearAllHint: 'Shift + 右键打开原菜单'
     },
     en: {
       cardTitle: 'Model Quota',
@@ -1786,18 +1853,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxDirLabel: 'Folder',
       ctxBadgeRec: 'Best',
       ctxCustomLabel: 'Custom Open With',
-      ctxCustomDesc: 'Add any local application (pick from list, browse, or enter a path) to pin it at the top of the context menu.',
-      ctxCustomAdd: '+ Add App',
-      ctxCustomClose: 'Hide',
-      ctxCustomPick: 'Browse App…',
+      ctxCustomDesc: 'Add any local application to pin it at the top of the context menu.',
+      ctxCustomPick: 'Add App',
       ctxCustomPicking: 'Picking…',
-      ctxCustomPickFailed: 'Could not open picker; use search or path input below',
+      ctxCustomPickFailed: 'Could not open picker, please try again',
       ctxCustomSearchPlaceholder: 'Search installed apps by name or path…',
       ctxCustomManualTitle: 'Or add by executable / .app path',
       ctxCustomNamePlaceholder: 'Display name (optional)',
       ctxCustomPathPlaceholder: '/Applications/Typora.app',
       ctxCustomSubmit: 'Add',
-      ctxCustomEmpty: 'No custom apps added yet; click + Add App or Browse App…',
+      ctxCustomEmpty: 'No custom apps added yet; click Add App to add one',
       ctxCustomPickerEmpty: 'No matching installed apps',
       ctxCustomPathRequired: 'Please enter an application path',
       ctxCustomPathNotFound: 'Application not found at that path',
@@ -1805,7 +1870,29 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       ctxCustomAdded: 'Added to Custom Open With',
       ctxTargetFile: 'Files',
       ctxTargetUrl: 'Links',
-      ctxTargetAll: 'All'
+      ctxTargetAll: 'All',
+      sessionStatusLabel: 'Session Status & Pending Markers',
+      sessionStatusDesc: 'Highlight sidebar conversations with distinct colors and animations for running, waiting, completed, and pending states, plus a composer pending-marker button.',
+      pendingAutoClearLabel: 'Auto-clear pending on reply',
+      pendingAutoClearDescOn: 'When enabled: automatically clears the pending marker after you send a reply in that conversation.',
+      pendingAutoClearDescOff: 'When disabled: pending markers persist until you clear them manually.',
+      pendingPresetLabel: 'Preset Tag Notes',
+      pendingPresetDesc: 'Quick-pick note chips shown in the popover when marking a conversation as pending.',
+      pendingPresetPlaceholder: 'Enter preset tag note (e.g. To Test)…',
+      pendingPresetEmpty: 'No preset notes yet; add one above',
+      pendingMarkBtnTip: 'Mark as pending with note',
+      pendingMarkedBtnTip: 'Marked as pending (click to edit or clear)',
+      pendingPopoverTitle: 'Pending Note',
+      pendingPresetsTitle: 'Quick Presets',
+      pendingInputPlaceholder: 'Add a note (optional)…',
+      pendingSaveBtn: 'Save',
+      pendingClearBtn: 'Clear Marker',
+      pendingSettingsBtn: 'Settings',
+      pendingBadgeTitle: 'Pending',
+      pendingNoNote: 'Marked as pending (no note)',
+      pendingMenuEdit: 'Edit Pending Note',
+      pendingMenuClear: 'Clear Pending Marker',
+      pendingClearAllHint: 'Shift + Right-Click for native menu'
     }
   };
 
@@ -1854,8 +1941,51 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     skillBarEnabled: true,
     composerSkills: ['ponytail'],
     contextMenuEnhance: true,
-    customOpenApps: []
+    customOpenApps: [],
+    sessionStatusEnhance: true,
+    pendingAutoClearOnReply: true,
+    pendingPresetNotes: ['待自测', '待确认', '等联调', '稍后跟进'],
+    pendingTasks: {}
   };
+
+  function normalizePendingPresetNotesClient(raw, langSetting) {
+    if (!Array.isArray(raw)) {
+      return resolveLang(langSetting) === 'en'
+        ? ['To Test', 'Needs Confirm', 'Awaiting Sync', 'Follow Up']
+        : ['待自测', '待确认', '等联调', '稍后跟进'];
+    }
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const clean = String(item || '').trim().slice(0, 48);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 24) break;
+    }
+    return out;
+  }
+
+  function normalizePendingTasksClient(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const now = Date.now();
+    const entries = [];
+    for (const [rawId, item] of Object.entries(raw)) {
+      const cid = String(rawId || '').trim();
+      if (!cid || cid.length > 128) continue;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const tag = typeof item.tag === 'string' ? item.tag.trim().slice(0, 40) : '';
+      const note = typeof item.note === 'string' ? item.note.trim().slice(0, 200) : '';
+      const createdAt = Number.isFinite(Number(item.createdAt)) && Number(item.createdAt) > 0 ? Number(item.createdAt) : now;
+      const updatedAt = Number.isFinite(Number(item.updatedAt)) && Number(item.updatedAt) > 0 ? Number(item.updatedAt) : createdAt;
+      const baselineUserInputMs = Number.isFinite(Number(item.baselineUserInputMs)) && Number(item.baselineUserInputMs) >= 0 ? Number(item.baselineUserInputMs) : 0;
+      entries.push([cid, { tag, note, createdAt, updatedAt, baselineUserInputMs }]);
+    }
+    entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    const out = {};
+    for (const [cid, val] of entries.slice(0, 200)) out[cid] = val;
+    return out;
+  }
 
   function normalizeCustomOpenAppsClient(raw) {
     if (!Array.isArray(raw)) return [];
@@ -1936,7 +2066,11 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           .map(n => n.trim()))]
         : [...DEFAULT_SETTINGS.composerSkills],
       contextMenuEnhance: source.contextMenuEnhance !== false,
-      customOpenApps: normalizeCustomOpenAppsClient(source.customOpenApps)
+      customOpenApps: normalizeCustomOpenAppsClient(source.customOpenApps),
+      sessionStatusEnhance: source.sessionStatusEnhance !== false,
+      pendingAutoClearOnReply: source.pendingAutoClearOnReply !== false,
+      pendingPresetNotes: normalizePendingPresetNotesClient(source.pendingPresetNotes, source.language),
+      pendingTasks: normalizePendingTasksClient(source.pendingTasks)
     };
   }
 
@@ -3251,7 +3385,309 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         transition: none !important;
         transform: none !important;
       }
+      [data-testid="conversation-row-sidebar"][data-agx-status]::before,
+      [data-testid="conversation-row-sidebar"][data-agx-status]::after {
+        animation: none !important;
+      }
     }
+    /* --- 左侧会话列表状态色彩与动效 --- */
+    /* background-size 为 200% 时，200% -> 0% 的位移恰好为一个完整平铺周期，确保首尾无缝衔接不闪烁 */
+    @keyframes agx-row-sweep {
+      0% { background-position: 200% 0; }
+      100% { background-position: 0% 0; }
+    }
+    @keyframes agx-bar-pulse {
+      0%, 100% { opacity: 0.72; transform: scaleY(0.86); }
+      50% { opacity: 1; transform: scaleY(1); }
+    }
+    @keyframes agx-row-alert {
+      0%, 100% { opacity: 0.32; }
+      50% { opacity: 0.92; }
+    }
+    @keyframes agx-bar-alert {
+      0%, 100% { opacity: 0.65; box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.35); }
+      50% { opacity: 1; box-shadow: 0 0 8px 1px rgba(249, 115, 22, 0.55); }
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status],
+    [data-testid="conversation-row-sidebar"][data-agx-pending="true"] {
+      position: relative;
+      overflow: hidden;
+      transition: background-color 180ms ease, box-shadow 180ms ease;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status]::before,
+    [data-testid="conversation-row-sidebar"][data-agx-pending="true"]::before {
+      content: '';
+      position: absolute;
+      left: 0; top: 4px; bottom: 4px;
+      width: 3px;
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 2;
+      opacity: 0;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status]::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 0;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="running"] {
+      background: rgba(16, 185, 129, 0.12) !important;
+      box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.28);
+    }
+    html[data-agx-scheme="dark"] [data-testid="conversation-row-sidebar"][data-agx-status="running"] {
+      background: rgba(16, 185, 129, 0.16) !important;
+      box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.34);
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="running"]::before {
+      opacity: 1;
+      background: #10b981;
+      animation: agx-bar-pulse 1.5s ease-in-out infinite;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="running"]::after {
+      background: linear-gradient(90deg, transparent 0%, rgba(16, 185, 129, 0.18) 42%, rgba(52, 211, 153, 0.3) 50%, rgba(16, 185, 129, 0.18) 58%, transparent 100%);
+      background-size: 200% 100%;
+      background-repeat: repeat-x;
+      animation: agx-row-sweep 2.1s linear infinite;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="attention"] {
+      background: rgba(249, 115, 22, 0.15) !important;
+      box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.42);
+    }
+    html[data-agx-scheme="dark"] [data-testid="conversation-row-sidebar"][data-agx-status="attention"] {
+      background: rgba(249, 115, 22, 0.2) !important;
+      box-shadow: inset 0 0 0 1px rgba(251, 146, 60, 0.48);
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="attention"]::before {
+      opacity: 1;
+      background: #f97316;
+      animation: agx-bar-alert 1.15s ease-in-out infinite;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="attention"]::after {
+      background: linear-gradient(90deg, rgba(249, 115, 22, 0.22), transparent 68%);
+      animation: agx-row-alert 1.3s ease-in-out infinite;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="done"] {
+      background: rgba(59, 130, 246, 0.12) !important;
+      box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.28);
+    }
+    html[data-agx-scheme="dark"] [data-testid="conversation-row-sidebar"][data-agx-status="done"] {
+      background: rgba(59, 130, 246, 0.18) !important;
+      box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.36);
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="done"]::before {
+      opacity: 1;
+      background: #3b82f6;
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="idle"][data-agx-pending="true"] {
+      background: rgba(139, 92, 246, 0.11) !important;
+      box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.28);
+    }
+    html[data-agx-scheme="dark"] [data-testid="conversation-row-sidebar"][data-agx-status="idle"][data-agx-pending="true"] {
+      background: rgba(139, 92, 246, 0.17) !important;
+      box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.36);
+    }
+    [data-testid="conversation-row-sidebar"][data-agx-status="idle"][data-agx-pending="true"]::before {
+      opacity: 1;
+      background: #8b5cf6;
+    }
+    [data-testid="conversation-row-sidebar"][data-selected="true"][data-agx-status="running"],
+    [data-testid="conversation-row-sidebar"][data-selected="true"][data-agx-status="attention"],
+    [data-testid="conversation-row-sidebar"][data-selected="true"][data-agx-status="done"],
+    [data-testid="conversation-row-sidebar"][data-selected="true"][data-agx-status="idle"][data-agx-pending="true"] {
+      box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--foreground, #000) 24%, transparent);
+    }
+    .agx-row-active-arrow {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 10px; height: 10px; margin-right: 4px; flex: 0 0 auto;
+      pointer-events: none; position: relative; z-index: 1;
+      color: var(--foreground, currentColor); opacity: 0.92;
+    }
+    .agx-row-pending-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 18px; height: 18px; margin-left: 5px; flex: 0 0 auto;
+      border-radius: 5px; pointer-events: none; position: relative; z-index: 1;
+      color: #7c3aed; background: rgba(139, 92, 246, 0.14);
+      border: 1px solid rgba(139, 92, 246, 0.32);
+    }
+    html[data-agx-scheme="dark"] .agx-row-pending-badge {
+      color: #c4b5fd; background: rgba(139, 92, 246, 0.22);
+      border-color: rgba(167, 139, 250, 0.4);
+    }
+    /* --- 输入框右下角待处理按钮与 Popup 弹窗 --- */
+    .agx-pending-btn {
+      position: relative; display: inline-flex; align-items: center; justify-content: center;
+      box-sizing: border-box; width: 28px; height: 28px; padding: 0; margin-right: 4px; flex: 0 0 auto;
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.34)); border-radius: 999px;
+      background: color-mix(in srgb, var(--foreground, #000) 6%, transparent);
+      color: var(--foreground, inherit); opacity: 0.78; cursor: pointer;
+      transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease, transform 140ms ease, color 140ms ease;
+    }
+    .agx-pending-btn:hover {
+      opacity: 1; background: rgba(139, 92, 246, 0.14); border-color: rgba(139, 92, 246, 0.45);
+      color: #7c3aed; transform: translateY(-0.5px);
+    }
+    .agx-pending-btn[data-active="true"] {
+      opacity: 1; color: #7c3aed;
+      background: rgba(139, 92, 246, 0.18); border-color: rgba(139, 92, 246, 0.56);
+    }
+    html[data-agx-scheme="dark"] .agx-pending-btn:hover,
+    html[data-agx-scheme="dark"] .agx-pending-btn[data-active="true"] {
+      color: #c4b5fd; border-color: rgba(167, 139, 250, 0.58); background: rgba(139, 92, 246, 0.24);
+    }
+    #\${PENDING_POPOVER_ID} {
+      position: fixed; z-index: 2147483195; width: 228px; box-sizing: border-box; padding: 6px;
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--popover, var(--card, #ffffff)) 97%, transparent);
+      backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2);
+      color: var(--foreground, inherit);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+      box-shadow: 0 12px 32px -10px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    #\${PENDING_POPOVER_ID}[hidden] { display: none; }
+    #\${PENDING_POPOVER_ID} .agx-pp-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 4px 4px 6px 8px;
+      font-size: 11.5px; font-weight: 600;
+      color: var(--muted-foreground, #737373);
+      border-bottom: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.18)) 70%, transparent);
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-title { display: inline-flex; align-items: center; gap: 5px; color: inherit; }
+    #\${PENDING_POPOVER_ID} .agx-pp-title svg { opacity: 0.72; }
+    #\${PENDING_POPOVER_ID} .agx-pp-settings {
+      appearance: none; padding: 2px 6px; border: 0; border-radius: 5px;
+      background: transparent; color: var(--muted-foreground, #737373);
+      font: inherit; font-size: 11px; font-weight: 500; line-height: 1.4; cursor: pointer;
+      transition: background-color 100ms ease, color 100ms ease;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-settings:hover {
+      background: color-mix(in srgb, var(--foreground, #000) 7%, transparent);
+      color: var(--foreground, inherit);
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-presets {
+      display: flex; flex-direction: column; gap: 1px;
+      max-height: 184px; overflow-y: auto;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset {
+      appearance: none; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 6px; border: 0; cursor: pointer;
+      background: transparent; color: var(--foreground, inherit);
+      font: inherit; font-size: 12px; line-height: 1.3; text-align: left;
+      transition: background-color 100ms ease;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset-text {
+      flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset-check {
+      flex: 0 0 auto; font-size: 11px; opacity: 0; color: var(--foreground, inherit);
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset:hover {
+      background: color-mix(in srgb, var(--foreground, #000) 6%, transparent);
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset[data-active="true"] {
+      background: color-mix(in srgb, var(--foreground, #000) 8%, transparent);
+      font-weight: 500;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-preset[data-active="true"] .agx-pp-preset-check { opacity: 0.78; }
+    #\${PENDING_POPOVER_ID} .agx-pp-sep {
+      height: 1px; margin: 2px 4px;
+      background: color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.18)) 70%, transparent);
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-input-wrap {
+      padding: 2px 2px;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-input {
+      width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px;
+      border: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.25)) 85%, transparent);
+      background: color-mix(in srgb, var(--foreground, #000) 3%, transparent);
+      color: var(--foreground, inherit); font: inherit; font-size: 12px; line-height: 1.35;
+      outline: none !important; box-shadow: none !important;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-input:focus {
+      border-color: color-mix(in srgb, var(--foreground, #000) 34%, transparent);
+      background: var(--background, var(--card, transparent));
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-clear {
+      appearance: none; width: 100%; display: flex; align-items: center; gap: 6px;
+      padding: 6px 8px; border: 0; border-radius: 6px;
+      background: transparent; color: var(--muted-foreground, #737373);
+      font: inherit; font-size: 12px; line-height: 1.3; text-align: left; cursor: pointer;
+      transition: background-color 100ms ease, color 100ms ease;
+    }
+    #\${PENDING_POPOVER_ID} .agx-pp-clear:hover {
+      background: rgba(239, 68, 68, 0.09); color: #dc2626;
+    }
+    html[data-agx-scheme="dark"] #\${PENDING_POPOVER_ID} .agx-pp-clear:hover { color: #f87171; }
+    #\${PENDING_TOOLTIP_ID} {
+      position: fixed; z-index: 2147483190; max-width: 280px; box-sizing: border-box; padding: 5px 9px;
+      border-radius: 8px; pointer-events: none;
+      display: flex; align-items: baseline; gap: 6px;
+      background: color-mix(in srgb, var(--popover, var(--card, #ffffff)) 96%, transparent);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      color: var(--foreground, inherit);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
+      box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.08);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      font-size: 12px; line-height: 1.4;
+    }
+    #\${PENDING_TOOLTIP_ID}[hidden] { display: none; }
+    #\${PENDING_TOOLTIP_ID} .agx-pt-tag {
+      flex: 0 0 auto; font-size: 11.5px; font-weight: 600; color: var(--foreground, inherit); white-space: nowrap;
+    }
+    #\${PENDING_TOOLTIP_ID} .agx-pt-note {
+      flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--muted-foreground, #666);
+      padding-left: 6px; border-left: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.28)) 85%, transparent);
+      word-break: break-word;
+    }
+    #\${PENDING_MENU_ID} {
+      position: fixed; z-index: 2147483200; min-width: 196px; max-width: 260px; padding: 5px; box-sizing: border-box;
+      border-radius: 11px; user-select: none;
+      background: color-mix(in srgb, var(--popover, var(--card, #ffffff)) 95%, transparent);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      color: var(--foreground, inherit);
+      border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+      box-shadow: 0 16px 38px -10px rgba(0, 0, 0, 0.32);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    }
+    #\${PENDING_MENU_ID}[hidden] { display: none; }
+    #\${PENDING_MENU_ID} .agx-pm-note {
+      padding: 5px 8px 6px; margin-bottom: 3px; font-size: 11px; color: var(--muted-foreground, #888);
+      border-bottom: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.2)) 75%, transparent);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    #\${PENDING_MENU_ID} .agx-pm-item {
+      width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+      border: 0; border-radius: 7px; background: transparent; color: inherit;
+      font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+    }
+    #\${PENDING_MENU_ID} .agx-pm-item:hover { background: color-mix(in srgb, var(--foreground, #000) 8%, transparent); }
+    #\${PENDING_MENU_ID} .agx-pm-item.agx-pm-danger { color: #ef4444; }
+    #\${PENDING_MENU_ID} .agx-pm-foot {
+      margin-top: 3px; padding: 4px 8px 1px; font-size: 10px; text-align: right;
+      color: var(--muted-foreground, #888); opacity: 0.65;
+      border-top: 1px solid color-mix(in srgb, var(--border, rgba(128, 128, 128, 0.2)) 75%, transparent);
+    }
+    /* 设置页预设备注管理 */
+    #\${SETTINGS_PANEL_ID} .gqs-preset-add-row { display: flex; align-items: center; gap: 8px; }
+    #\${SETTINGS_PANEL_ID} .gqs-preset-add-row .gqs-ctx-input { flex: 1 1 auto; min-width: 0; }
+    #\${SETTINGS_PANEL_ID} .gqs-preset-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    #\${SETTINGS_PANEL_ID} .gqs-preset-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px 4px 10px;
+      border-radius: 999px; font-size: 12px;
+      border: 1px solid rgba(139, 92, 246, 0.32); background: rgba(139, 92, 246, 0.1);
+      color: var(--foreground, inherit);
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-preset-del {
+      appearance: none; border: 0; padding: 0; width: 16px; height: 16px; border-radius: 50%;
+      background: transparent; color: inherit; opacity: 0.55; font-size: 13px; line-height: 1; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    #\${SETTINGS_PANEL_ID} .gqs-preset-del:hover { opacity: 1; color: #ef4444; background: rgba(239, 68, 68, 0.14); }
   \`;
   document.head.appendChild(style);
 
@@ -3311,6 +3747,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     releaseNote: INITIAL_RELEASE_NOTE,
     // skill 开关：units 由宿主扫描后推回来，客户端只缓存展示与乐观状态
     skills: { units: [], loading: false, error: '', pickerOpen: false },
+    pendingPresetDraft: '',
     localApps: window.__antigravityXState?.localApps || { platform: '', apps: [] },
     workspaces: window.__antigravityXState?.workspaces || { byConversation: {}, byProject: {}, list: [] },
     ctxPicker: {
@@ -3338,9 +3775,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   };
 
-  function openPluginSettings() {
+  function openPluginSettings(onReady) {
     if (document.getElementById(SETTINGS_NAV_ID)) {
       activatePluginSettingsTab();
+      if (typeof onReady === 'function') onReady();
       return;
     }
     const btn = document.querySelector('[data-testid="settings-button"]');
@@ -3355,6 +3793,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       if (nav && findContentHost(sidebar)) {
         clearInterval(poll);
         activatePluginSettingsTab();
+        if (typeof onReady === 'function') onReady();
       } else if (tries > 20) {
         clearInterval(poll);
       }
@@ -4045,31 +4484,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         </div>
         <div class="gqs-seg">
           <button type="button" class="gqs-pill" data-ctx-custom-pick\${state.ctxPicker.picking ? ' disabled' : ''}>\${state.ctxPicker.picking ? t('ctxCustomPicking') : t('ctxCustomPick')}</button>
-          <button type="button" class="gqs-pill" data-ctx-custom-add>\${state.ctxPicker.open ? t('ctxCustomClose') : t('ctxCustomAdd')}</button>
         </div>
       </div>
-      \${state.ctxPicker.open && cfg.contextMenuEnhance ? \`
-        <div class="gqs-ctx-picker">
-          <input type="search" class="gqs-ctx-input" data-ctx-search value="\${escapeHtml(state.ctxPicker.query)}" placeholder="\${escapeHtml(t('ctxCustomSearchPlaceholder'))}" />
-          <div class="gqs-ctx-picker-list">\${renderCtxPickerListHtml()}</div>
-          <div class="gqs-ctx-manual">
-            <div class="gqs-desc" style="font-weight:500">\${t('ctxCustomManualTitle')}</div>
-            <div class="gqs-ctx-manual-row">
-              <input type="text" class="gqs-ctx-input gqs-ctx-input-name" data-ctx-manual-name value="\${escapeHtml(state.ctxPicker.manualName)}" placeholder="\${escapeHtml(t('ctxCustomNamePlaceholder'))}" />
-              <input type="text" class="gqs-ctx-input gqs-ctx-input-path" data-ctx-manual-path value="\${escapeHtml(state.ctxPicker.manualPath)}" placeholder="\${escapeHtml(t('ctxCustomPathPlaceholder'))}" />
-            </div>
-            <div class="gqs-ctx-manual-row" style="justify-content:space-between">
-              <div class="gqs-ctx-target-seg">
-                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="file" data-active="\${state.ctxPicker.manualTarget === 'file'}">\${t('ctxTargetFile')}</button>
-                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="url" data-active="\${state.ctxPicker.manualTarget === 'url'}">\${t('ctxTargetUrl')}</button>
-                <button type="button" class="gqs-ctx-tbtn" data-ctx-manual-target="all" data-active="\${state.ctxPicker.manualTarget === 'all'}">\${t('ctxTargetAll')}</button>
-              </div>
-              <button type="button" class="gqs-pill gqs-btn-primary" data-ctx-manual-submit>\${t('ctxCustomSubmit')}</button>
-            </div>
-            <div class="gqs-ctx-error" data-ctx-error\${state.ctxPicker.error ? '' : ' hidden'}>\${escapeHtml(state.ctxPicker.error || '')}</div>
-          </div>
-        </div>
-      \` : (state.ctxPicker.error ? \`<div class="gqs-row gqs-row-sub"><div class="gqs-ctx-error" data-ctx-error>\${escapeHtml(state.ctxPicker.error)}</div></div>\` : '')}
+      \${state.ctxPicker.error ? \`<div class="gqs-row gqs-row-sub"><div class="gqs-ctx-error" data-ctx-error>\${escapeHtml(state.ctxPicker.error)}</div></div>\` : ''}
       <div class="gqs-skills gqs-ctx-custom-list" data-disabled="\${!cfg.contextMenuEnhance}">
         \${customApps.length ? customApps.map(app => \`
           <div class="gqs-skill-item" data-ctx-app-row="\${escapeHtml(app.id)}">
@@ -4093,6 +4510,43 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     \`;
 
     const generalTabHtml = \`
+      <div class="gqs-section" data-agx-section="session-status">
+        <div class="gqs-row">
+          <div>
+            <div class="gqs-label">\${t('sessionStatusLabel')}</div>
+            <div class="gqs-desc">\${t('sessionStatusDesc')}</div>
+          </div>
+          \${renderSwitch('sessionStatusEnhance', cfg.sessionStatusEnhance)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.sessionStatusEnhance}">
+          <div>
+            <div class="gqs-label" style="font-size:12.5px;font-weight:500">\${t('pendingAutoClearLabel')}</div>
+            <div class="gqs-desc">\${cfg.pendingAutoClearOnReply ? t('pendingAutoClearDescOn') : t('pendingAutoClearDescOff')}</div>
+          </div>
+          \${renderSwitch('pendingAutoClearOnReply', cfg.pendingAutoClearOnReply)}
+        </div>
+        <div class="gqs-row gqs-row-sub" data-disabled="\${!cfg.sessionStatusEnhance}">
+          <div style="width:100%">
+            <div class="gqs-label" style="font-size:12.5px;font-weight:500">\${t('pendingPresetLabel')}</div>
+            <div class="gqs-desc" style="margin-bottom:8px">\${t('pendingPresetDesc')}</div>
+            <div class="gqs-preset-add-row">
+              <input type="text" class="gqs-ctx-input" data-pending-preset-input maxlength="48" placeholder="\${escapeHtml(t('pendingPresetPlaceholder'))}" value="\${escapeHtml(state.pendingPresetDraft || '')}" />
+              <button type="button" class="gqs-pill gqs-btn-primary" data-pending-preset-add>\${t('ctxCustomSubmit')}</button>
+            </div>
+            <div class="gqs-preset-tags">
+              \${(Array.isArray(cfg.pendingPresetNotes) && cfg.pendingPresetNotes.length)
+                ? cfg.pendingPresetNotes.map((tag, idx) => \`
+                  <span class="gqs-preset-chip">
+                    <span>\${escapeHtml(tag)}</span>
+                    <button type="button" class="gqs-preset-del" data-pending-preset-del="\${idx}" title="\${escapeHtml(t('skillRemove'))}" aria-label="\${escapeHtml(t('skillRemove'))}">×</button>
+                  </span>
+                \`).join('')
+                : \`<div class="gqs-desc">\${t('pendingPresetEmpty')}</div>\`}
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="gqs-section">
         <div class="gqs-row">
           <div>
@@ -4206,6 +4660,44 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
         if (key === 'contextMenuEnhance' && !nextVal) {
           closeContextMenu();
         }
+        if (key === 'sessionStatusEnhance' && !nextVal) {
+          closePendingPopover(false);
+          closePendingMenu();
+          hidePendingTooltip();
+        }
+      });
+    });
+    const addPendingPresetFromInput = () => {
+      const val = String(state.pendingPresetDraft || '').trim().slice(0, 48);
+      if (!val) return;
+      const prevList = Array.isArray(state.settings.pendingPresetNotes) ? state.settings.pendingPresetNotes : [];
+      state.pendingPresetDraft = '';
+      if (prevList.includes(val)) {
+        renderSettingsPanel();
+        return;
+      }
+      saveSettings({ ...state.settings, pendingPresetNotes: [...prevList, val] });
+    };
+    panel.querySelectorAll('[data-pending-preset-input]').forEach(input => {
+      input.addEventListener('input', () => {
+        state.pendingPresetDraft = input.value;
+      });
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          addPendingPresetFromInput();
+        }
+      });
+    });
+    panel.querySelectorAll('[data-pending-preset-add]').forEach(btn => {
+      btn.addEventListener('click', () => addPendingPresetFromInput());
+    });
+    panel.querySelectorAll('[data-pending-preset-del]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-pending-preset-del'));
+        const prevList = Array.isArray(state.settings.pendingPresetNotes) ? state.settings.pendingPresetNotes : [];
+        if (!Number.isInteger(idx) || idx < 0 || idx >= prevList.length) return;
+        saveSettings({ ...state.settings, pendingPresetNotes: prevList.filter((_, i) => i !== idx) });
       });
     });
     const setCtxInlineError = (msg) => {
@@ -5075,6 +5567,178 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   let pendingSwitchRequest = null;
   let activeSwitchTarget = null;
 
+  const ORCH_PREF_STORAGE_KEY = 'antigravity-x-orch-pref';
+  let hostReduxStore = null;
+  let hostPrefStore = null;
+  let orchPrefSub = null;
+  let lastOrchPrefSig = '';
+  let orchSyncTimer = null;
+
+  function findHostStores() {
+    if (hostReduxStore && hostPrefStore) return { store: hostReduxStore, prefStore: hostPrefStore };
+    try {
+      const roots = [document.getElementById('root'), document.getElementById('app'), ...Array.from(document.body?.children || [])].filter(Boolean);
+      let startFiber = null;
+      for (const el of roots) {
+        const fk = Object.keys(el).find(k => k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$'));
+        if (fk && el[fk]) {
+          startFiber = el[fk];
+          break;
+        }
+      }
+      if (startFiber) {
+        const stack = [startFiber];
+        let visited = 0;
+        while (stack.length && visited < 400 && (!hostReduxStore || !hostPrefStore)) {
+          const f = stack.pop();
+          visited += 1;
+          const val = f?.memoizedProps?.value;
+          if (val && typeof val === 'object') {
+            if (!hostReduxStore && val.store && typeof val.store.getState === 'function' && typeof val.store.dispatch === 'function') {
+              hostReduxStore = val.store;
+            }
+            if (!hostPrefStore && typeof val.getState === 'function' && typeof val.onDidChange === 'function') {
+              try {
+                if (typeof val.getState()?.getPrefValue === 'function') hostPrefStore = val;
+              } catch {}
+            }
+          }
+          if (f?.sibling) stack.push(f.sibling);
+          if (f?.child) stack.push(f.child);
+        }
+      }
+    } catch {}
+    return { store: hostReduxStore, prefStore: hostPrefStore };
+  }
+
+  function readGlobalOrchPrefs(prefStore) {
+    try {
+      const st = prefStore?.getState?.();
+      const rawModel = st?.getPrefValue?.('orchestratorModel');
+      const rawExecutor = st?.getPrefValue?.('orchestratorExecutorModel');
+      return {
+        model: Number.isFinite(Number(rawModel)) ? Number(rawModel) : 0,
+        executor: Number.isFinite(Number(rawExecutor)) ? Number(rawExecutor) : 0
+      };
+    } catch {
+      return { model: 0, executor: 0 };
+    }
+  }
+
+  function resolveModelFamilyByEnum(modelEnum) {
+    if (typeof modelEnum !== 'number' || modelEnum <= 0) return '';
+    try {
+      const { store } = findHostStores();
+      const configs = store?.getState?.()?.userStatus?.cascadeModelConfigData?.clientModelConfigs;
+      if (!Array.isArray(configs)) return '';
+      const matched = configs.find(c => c?.modelOrAlias?.choice?.value === modelEnum);
+      if (!matched?.label) return '';
+      return parseModelDisplay(matched.label, matched.modelId || '').familyName || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function resolveGlobalOrchestratorPrimary() {
+    const { prefStore } = findHostStores();
+    const { model } = readGlobalOrchPrefs(prefStore);
+    return model > 0 ? resolveModelFamilyByEnum(model) : '';
+  }
+
+  function clearConversationOrchestratorOverrides(onlyMismatchedFamily = '') {
+    try {
+      const { store } = findHostStores();
+      const byConv = store?.getState?.()?.modelSelection?.orchestratorByConversation;
+      if (!byConv || typeof byConv !== 'object') return false;
+      const entries = Object.entries(byConv);
+      if (!entries.length) return false;
+      const targetNorm = onlyMismatchedFamily ? stripModelPrefix(onlyMismatchedFamily) : '';
+      let cleared = false;
+      for (const [cid, val] of entries) {
+        if (targetNorm && val !== 'default') {
+          const valFam = resolveModelFamilyByEnum(val);
+          if (!valFam || stripModelPrefix(valFam) === targetNorm) continue;
+        }
+        // model=0 对应宿主 I.Model.UNSPECIFIED，会直接移除旧会话锁死的 orchestratorByConversation 覆盖
+        store.dispatch({
+          type: 'modelSelection/orchestratorModelPicked',
+          payload: { conversationId: cid, model: 0 }
+        });
+        cleared = true;
+      }
+      return cleared;
+    } catch {
+      return false;
+    }
+  }
+
+  function invalidateOrchestratorRailCache() {
+    nativeCatalog = { families: [], capturedAt: 0, promise: null };
+    nativeCatalogAutoTried = false;
+    for (const c of trackedRailContainers) {
+      const st = modelRailStates.get(c);
+      if (st) {
+        st.lastOrchestratorPrimary = '';
+        st.renderKey = '';
+      }
+    }
+    if (modelPopoverOpen) closeModelPopover();
+    if (effortPopoverOpen) closeEffortPopover();
+    requestAnimationFrame(() => syncModelRail());
+    if (orchSyncTimer) clearTimeout(orchSyncTimer);
+    orchSyncTimer = setTimeout(() => {
+      orchSyncTimer = null;
+      syncModelRail();
+    }, 120);
+  }
+
+  function ensureOrchestratorPrefWatch() {
+    if (orchPrefSub) return;
+    const { store, prefStore } = findHostStores();
+    if (!prefStore) return;
+    const cur = readGlobalOrchPrefs(prefStore);
+    const curSig = \`\${cur.model}:\${cur.executor}\`;
+    let prevSig = '';
+    try { prevSig = localStorage.getItem(ORCH_PREF_STORAGE_KEY) || ''; } catch {}
+
+    let deferInitialPersist = false;
+    if (state.settings.masterEnabled) {
+      if (prevSig && prevSig !== curSig) {
+        clearConversationOrchestratorOverrides('');
+        invalidateOrchestratorRailCache();
+      } else if (!prevSig && cur.model > 0) {
+        const globalFam = resolveModelFamilyByEnum(cur.model);
+        const byConv = store?.getState?.()?.modelSelection?.orchestratorByConversation;
+        const hasOverrides = Boolean(byConv && typeof byConv === 'object' && Object.keys(byConv).length > 0);
+        if (globalFam) {
+          if (clearConversationOrchestratorOverrides(globalFam)) {
+            invalidateOrchestratorRailCache();
+          }
+        } else if (hasOverrides) {
+          // clientModelConfigs 尚未水合完成，暂缓写入标记，待后续 ensureMounted 重试首次自愈
+          deferInitialPersist = true;
+        }
+      }
+    }
+    if (deferInitialPersist) return;
+
+    lastOrchPrefSig = curSig;
+    try { localStorage.setItem(ORCH_PREF_STORAGE_KEY, curSig); } catch {}
+
+    try {
+      orchPrefSub = prefStore.onDidChange(() => {
+        const next = readGlobalOrchPrefs(prefStore);
+        const nextSig = \`\${next.model}:\${next.executor}\`;
+        if (nextSig === lastOrchPrefSig) return;
+        lastOrchPrefSig = nextSig;
+        try { localStorage.setItem(ORCH_PREF_STORAGE_KEY, nextSig); } catch {}
+        if (!state.settings.masterEnabled) return;
+        clearConversationOrchestratorOverrides('');
+        invalidateOrchestratorRailCache();
+      });
+    } catch {}
+  }
+
   function getModelRailState(container) {
     let st = modelRailStates.get(container);
     if (!st) {
@@ -5190,8 +5854,10 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const raw = String(parsed?.familyName || '').replace(/\\s+/g, ' ').trim();
     if (!raw) return { isOrchestrator: false, primaryModel: '' };
     if (/^orchestrator$/i.test(raw)) return { isOrchestrator: true, primaryModel: '' };
-    const m = raw.match(/^orchestrator(?:\\s+|\\s*\\()(.+?)\\)?$/i);
-    if (m) return { isOrchestrator: true, primaryModel: m[1].trim() };
+    const mParen = raw.match(/^orchestrator\\s*\\((.+)\\)$/i);
+    if (mParen) return { isOrchestrator: true, primaryModel: mParen[1].trim() };
+    const mSpace = raw.match(/^orchestrator\\s+(.+)$/i);
+    if (mSpace) return { isOrchestrator: true, primaryModel: mSpace[1].trim() };
     return { isOrchestrator: false, primaryModel: '' };
   }
 
@@ -5256,7 +5922,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const buttons = Array.from(footer.querySelectorAll('button')).filter(btn =>
       !btn.closest('.agx-model-rail-wrap') &&
       !btn.classList.contains('agx-enhance-btn') &&
-      !btn.classList.contains('agx-enhance-undo')
+      !btn.classList.contains('agx-enhance-undo') &&
+      !btn.classList.contains('agx-pending-btn')
     );
     const explicit = buttons.find(btn => {
       const tid = (btn.getAttribute('data-testid') || '').toLowerCase();
@@ -5629,6 +6296,9 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       node.closest('#' + EFFORT_POPOVER_ID) ||
       node.closest('#' + CONTEXT_MENU_ID) ||
       node.closest('#' + CONTEXT_TOAST_ID) ||
+      node.closest('#' + PENDING_TOOLTIP_ID) ||
+      node.closest('#' + PENDING_POPOVER_ID) ||
+      node.closest('#' + PENDING_MENU_ID) ||
       node.closest('#' + SETTINGS_PANEL_ID) ||
       node.closest('#' + WIDGET_ID)
     );
@@ -5806,9 +6476,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           const role = (el.getAttribute('role') || '').toLowerCase();
           if (testId === 'model-selector-view-usage' || role === 'menuitemradio') continue;
           if (isPureEffortItem(el)) continue;
-          const title = extractMenuItemTitle(el);
+          const isOrchRow = testId === 'model-selector-orchestrator';
+          const title = isOrchRow
+            ? (el.getAttribute('data-model-label') || extractMenuItemTitle(el) || 'Orchestrator')
+            : extractMenuItemTitle(el);
           if (!title) continue;
-          const subtitle = extractMenuItemSubtitle(el);
+          let subtitle = extractMenuItemSubtitle(el);
+          if (isOrchRow) {
+            const rawSub = String(el.querySelector('[data-testid="model-selector-orchestrator-model"]')?.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (rawSub) subtitle = parseModelDisplay(rawSub).familyName || rawSub;
+          }
           const parsed = parseModelDisplay(title);
           if (!parsed.familyName) continue;
           const key = parsed.familyName.toLowerCase();
@@ -5823,7 +6500,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             });
           }
           const group = map.get(key);
-          if (!group.subtitle && subtitle) group.subtitle = subtitle;
+          if (subtitle) group.subtitle = subtitle;
           if (parsed.effortKey && !group.variants.some(v => v.effortKey === parsed.effortKey)) {
             group.variants.push({ effortKey: parsed.effortKey, displayName: title });
           }
@@ -6065,7 +6742,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             }
 
             if (pickerRows && pickerRows.length) {
-              const primaryName = target.primaryModel || getLastOrchestratorPrimary(nativeBtn.closest?.('[data-agx-composer-id]')) || '';
+              const primaryName = target.primaryModel || resolveGlobalOrchestratorPrimary() || getLastOrchestratorPrimary(nativeBtn.closest?.('[data-agx-composer-id]')) || '';
               const pickerRow = (primaryName && pickerRows.find(el =>
                 matchesFamilyText(extractMenuItemTitle(el) || el.innerText || el.textContent || '', primaryName)
               )) || pickerRows[0];
@@ -6188,12 +6865,17 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
     const checkSvg = '<svg class="agx-mp-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
     const orchPrimaryFallback = getLastOrchestratorPrimary(targetCtx?.container);
+    const liveParsed = targetCtx?.nativeBtn?.isConnected
+      ? parseModelDisplay(readNativeModelText(targetCtx.nativeBtn))
+      : null;
+    const liveOrchPrimary = liveParsed ? parseOrchestratorInfo(liveParsed).primaryModel : '';
+    const globalOrchPrimary = resolveGlobalOrchestratorPrimary();
     pop.innerHTML = \`<div class="agx-mp-head"><span>\${escapeHtml(t('modelPickerTitle'))}</span></div>\` +
       families.map((f, idx) => {
         const selected = f.key === curFamilyKey;
         const isOrch = /^orchestrator\\b/i.test(f.familyName);
         const subEfforts = f.variants.map(v => v.effortKey ? (EFFORT_META[v.effortKey]?.en || v.effortKey) : '').filter(Boolean);
-        const orchPrimary = isOrch ? (orchPrimaryFallback || f.subtitle) : '';
+        const orchPrimary = isOrch ? (liveOrchPrimary || globalOrchPrimary || f.subtitle || orchPrimaryFallback) : '';
         const subText = orchPrimary
           ? \`\${t('orchestratorPrimaryPrefix')} · \${orchPrimary}\`
           : (subEfforts.length ? subEfforts.join(' · ') : (f.subtitle || ''));
@@ -6255,7 +6937,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
           : (nativeSwitching ? activeSwitchTarget : null);
         const matched = matchCurrentFamily(nativeCatalog.families, cp);
         const curOrch = parseOrchestratorInfo(cp);
-        const pModel = curOrch.primaryModel || ownedSt.lastOrchestratorPrimary || matched?.subtitle || '';
+        const pModel = curOrch.primaryModel || matched?.subtitle || resolveGlobalOrchestratorPrimary() || ownedSt.lastOrchestratorPrimary || '';
         void driveNativeModelSwitch(nativeBtn, activeTarget ? {
           ...activeTarget,
           effortKey
@@ -6350,11 +7032,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const curParsed = parseModelDisplay(readNativeModelText(nativeBtn));
     if (!curParsed.familyName) return;
     const orchInfo = parseOrchestratorInfo(curParsed);
+    const matchedNative = matchCurrentFamily(nativeCatalog.families, curParsed);
     if (orchInfo.isOrchestrator && orchInfo.primaryModel) {
       st.lastOrchestratorPrimary = orchInfo.primaryModel;
+      if (matchedNative) matchedNative.subtitle = orchInfo.primaryModel;
     }
-    const matchedNative = matchCurrentFamily(nativeCatalog.families, curParsed);
-    const orchPrimary = orchInfo.primaryModel || st.lastOrchestratorPrimary || matchedNative?.subtitle || '';
+    const orchPrimary = orchInfo.isOrchestrator
+      ? (orchInfo.primaryModel || matchedNative?.subtitle || resolveGlobalOrchestratorPrimary() || st.lastOrchestratorPrimary || '')
+      : '';
     const displayFamilyName = orchInfo.isOrchestrator
       ? (orchPrimary ? ('Orchestrator · ' + orchPrimary) : 'Orchestrator')
       : (matchedNative?.familyName || curParsed.familyName);
@@ -7318,6 +8003,692 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
   }
 
+  // --- 会话状态高亮、待处理标记与备注弹窗 ---
+  const PENDING_BOOKMARK_SVG = '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M4 2h8a1 1 0 0 1 1 1v11l-5-3-5 3V3a1 1 0 0 1 1-1Z"/></svg>';
+  const PENDING_BTN_SVG = '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 3.5h9a1.2 1.2 0 0 1 1.2 1.2v12.1l-5.7-3.5-5.7 3.5V4.7a1.2 1.2 0 0 1 1.2-1.2Z"/></svg>';
+
+  let sessionStatusReduxSub = null;
+  let sessionStatusRaf = 0;
+  let sidebarScrollTarget = null;
+  let sidebarScrollTimer = null;
+  let lastObservedActiveCid = '';
+  const prevRunStateById = new Map();
+  const recentlyCompletedIds = new Set();
+  let activePendingPopoverCid = '';
+  let pendingPopoverAnchorEl = null;
+  let activePendingMenuCid = '';
+  let hoveredPendingRow = null;
+
+  function protoTsToMs(ts) {
+    if (!ts || typeof ts !== 'object') return 0;
+    const sec = Number(ts.seconds || 0);
+    const nano = Number(ts.nanos || 0);
+    if (!Number.isFinite(sec) || sec <= 0) return 0;
+    return sec * 1000 + Math.floor((Number.isFinite(nano) ? nano : 0) / 1e6);
+  }
+
+  function getActiveConversationId(st) {
+    const fromRedux = st?.conversation?.convoState?.type === 'active'
+      ? String(st.conversation.convoState.cascadeId || '')
+      : '';
+    return fromRedux || getSessionContextIds().conversationId || '';
+  }
+
+  function getSummaryUserInputMs(cid) {
+    if (!cid) return 0;
+    const { store } = findHostStores();
+    const summary = store?.getState?.()?.trajectorySummaries?.summaries?.[cid];
+    return protoTsToMs(summary?.lastUserInputTime);
+  }
+
+  function isMainComposerContainer(container) {
+    if (!container || !container.isConnected) return false;
+    if (container.closest('[data-testid*="side-question" i], [data-testid*="side_question" i], [data-testid*="side-panel" i]')) {
+      return false;
+    }
+    try {
+      const fk = Object.keys(container).find(k => k.startsWith('__reactFiber$'));
+      if (fk && container[fk]) {
+        let f = container[fk];
+        for (let i = 0; i < 24 && f; i += 1) {
+          if (f.memoizedProps && typeof f.memoizedProps === 'object' && 'isSideQuestion' in f.memoizedProps) {
+            return !f.memoizedProps.isSideQuestion;
+          }
+          f = f.return;
+        }
+      }
+    } catch {}
+    return container === findComposerContainer();
+  }
+
+  function classifyRawSummaryState(st, cid, summary) {
+    if (!summary || summary.killed) return 'killed';
+    if ((summary.waitingSteps?.length || 0) > 0 || (summary.openCardCount || 0) > 0) {
+      return 'attention';
+    }
+    const subIds = st?.trajectorySummaries?.indexes?.byParent?.[cid];
+    if (subIds && typeof subIds === 'object') {
+      const summaries = st?.trajectorySummaries?.summaries;
+      const list = Array.isArray(subIds) ? subIds : Object.keys(subIds);
+      for (const subId of list) {
+        const sub = summaries?.[subId];
+        if (sub && !sub.killed && ((sub.waitingSteps?.length || 0) > 0 || (sub.openCardCount || 0) > 0)) {
+          return 'attention';
+        }
+      }
+    }
+    if (
+      summary.status === 2 ||
+      summary.status === 3 ||
+      summary.status === 4 ||
+      Boolean(summary.hasRunningSubagents) ||
+      Boolean(summary.notFullyIdle) ||
+      Boolean(summary.hasActiveChildren)
+    ) {
+      return 'running';
+    }
+    return 'idle';
+  }
+
+  function computeConversationRunState(st, cid, activeCid) {
+    const summary = st?.trajectorySummaries?.summaries?.[cid];
+    if (!summary || summary.killed) return 'idle';
+    const rawState = classifyRawSummaryState(st, cid, summary);
+    if (rawState === 'attention' || rawState === 'running') return rawState;
+    if (summary.annotations?.archived) return 'idle';
+    if (recentlyCompletedIds.has(cid)) return 'done';
+    if (cid !== activeCid) {
+      if (summary.annotations?.markedAsUnread) return 'done';
+      const lastModMs = protoTsToMs(summary.lastModifiedTime);
+      const localViewMs = (Number(st?.conversation?.localLastViewedTimes?.[cid]) || 0) * 1000;
+      const annoViewMs = protoTsToMs(summary.annotations?.lastUserViewTime);
+      const viewedMs = Math.max(localViewMs, annoViewMs);
+      if (lastModMs > 0 && lastModMs > viewedMs + 500) return 'done';
+    }
+    return 'idle';
+  }
+
+  function upsertPendingTask(cid, payload, keepExistingBaseline = true) {
+    if (!cid) return;
+    const now = Date.now();
+    const prevTasks = state.settings.pendingTasks && typeof state.settings.pendingTasks === 'object'
+      ? state.settings.pendingTasks
+      : {};
+    const existing = prevTasks[cid];
+    const isObj = payload && typeof payload === 'object';
+    const rawTag = isObj ? payload.tag : undefined;
+    const rawNote = isObj ? payload.note : payload;
+    const cleanTag = rawTag === undefined
+      ? (typeof existing?.tag === 'string' ? existing.tag : '')
+      : (typeof rawTag === 'string' ? rawTag.trim().slice(0, 40) : '');
+    const cleanNote = rawNote === undefined
+      ? (typeof existing?.note === 'string' ? existing.note : '')
+      : (typeof rawNote === 'string' ? rawNote.trim().slice(0, 200) : '');
+    const baselineUserInputMs = (keepExistingBaseline && existing && Number.isFinite(existing.baselineUserInputMs))
+      ? existing.baselineUserInputMs
+      : getSummaryUserInputMs(cid);
+    const nextTasks = {
+      ...prevTasks,
+      [cid]: {
+        tag: cleanTag,
+        note: cleanNote,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+        baselineUserInputMs
+      }
+    };
+    saveSettings({ ...state.settings, pendingTasks: nextTasks });
+  }
+
+  function clearPendingTask(cid) {
+    if (!cid) return;
+    const prevTasks = state.settings.pendingTasks;
+    if (!prevTasks || !prevTasks[cid]) return;
+    const nextTasks = { ...prevTasks };
+    delete nextTasks[cid];
+    saveSettings({ ...state.settings, pendingTasks: nextTasks });
+  }
+
+  function hidePendingTooltip() {
+    hoveredPendingRow = null;
+    const tip = document.getElementById(PENDING_TOOLTIP_ID);
+    if (tip) tip.hidden = true;
+  }
+
+  function showPendingTooltip(row, cid) {
+    if (!row || !cid || !state.settings.masterEnabled || !state.settings.sessionStatusEnhance) {
+      hidePendingTooltip();
+      return;
+    }
+    if (activePendingPopoverCid || activePendingMenuCid) {
+      hidePendingTooltip();
+      return;
+    }
+    const entry = state.settings.pendingTasks?.[cid];
+    if (!entry) {
+      hidePendingTooltip();
+      return;
+    }
+    hoveredPendingRow = row;
+    let tip = document.getElementById(PENDING_TOOLTIP_ID);
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.id = PENDING_TOOLTIP_ID;
+      tip.setAttribute('role', 'tooltip');
+      document.body.appendChild(tip);
+    }
+    const tagLabel = entry.tag || t('pendingBadgeTitle');
+    const noteText = entry.note || '';
+    tip.innerHTML = noteText
+      ? '<span class="agx-pt-tag">' + escapeHtml(tagLabel) + '</span><span class="agx-pt-note">' + escapeHtml(noteText) + '</span>'
+      : '<span class="agx-pt-tag">' + escapeHtml(tagLabel) + '</span>';
+    tip.hidden = false;
+    const rect = row.getBoundingClientRect();
+    const tw = tip.offsetWidth || 200;
+    const th = tip.offsetHeight || 48;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let left = rect.right + 8;
+    if (left + tw > vw - 8) left = Math.max(8, rect.left - tw - 8);
+    const top = Math.max(8, Math.min(vh - th - 8, rect.top + (rect.height - th) / 2));
+    tip.style.left = Math.round(left) + 'px';
+    tip.style.top = Math.round(top) + 'px';
+  }
+
+  let pendingNoteSaveTimer = 0;
+
+  function closePendingPopover(saveDraft = false) {
+    if (pendingNoteSaveTimer) {
+      clearTimeout(pendingNoteSaveTimer);
+      pendingNoteSaveTimer = 0;
+    }
+    const cid = activePendingPopoverCid;
+    const pop = document.getElementById(PENDING_POPOVER_ID);
+    if (saveDraft && cid && pop && !pop.hidden && state.settings.pendingTasks?.[cid]) {
+      const input = pop.querySelector('.agx-pp-input');
+      const curEntry = state.settings.pendingTasks[cid];
+      const draftNote = input ? input.value.trim().slice(0, 200) : (curEntry.note || '');
+      const draftTag = (pop.dataset.selectedTag || '').trim().slice(0, 40);
+      if (draftNote !== (curEntry.note || '') || draftTag !== (curEntry.tag || '')) {
+        upsertPendingTask(cid, { tag: draftTag, note: draftNote }, true);
+      }
+    }
+    activePendingPopoverCid = '';
+    pendingPopoverAnchorEl = null;
+    if (pop) pop.hidden = true;
+  }
+
+  function openPendingPopover(cid, anchorEl, point = null) {
+    if (!cid || !state.settings.masterEnabled || !state.settings.sessionStatusEnhance) return;
+    if (pendingNoteSaveTimer) {
+      clearTimeout(pendingNoteSaveTimer);
+      pendingNoteSaveTimer = 0;
+    }
+    closePendingMenu();
+    hidePendingTooltip();
+    activePendingPopoverCid = cid;
+    pendingPopoverAnchorEl = anchorEl || null;
+    const entry = state.settings.pendingTasks?.[cid] || { tag: '', note: '' };
+    let selectedTag = typeof entry.tag === 'string' ? entry.tag : '';
+    const presets = Array.isArray(state.settings.pendingPresetNotes) ? state.settings.pendingPresetNotes : [];
+
+    let pop = document.getElementById(PENDING_POPOVER_ID);
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = PENDING_POPOVER_ID;
+      pop.setAttribute('role', 'dialog');
+      document.body.appendChild(pop);
+    }
+    pop.dataset.selectedTag = selectedTag;
+
+    const presetsHtml = presets.length
+      ? '<div class="agx-pp-presets" role="listbox">' +
+        presets.map((txt, idx) =>
+          '<button type="button" class="agx-pp-preset" data-pp-preset="' + idx + '" data-active="' + (selectedTag === txt ? 'true' : 'false') + '">' +
+            '<span class="agx-pp-preset-text">' + escapeHtml(txt) + '</span>' +
+            '<span class="agx-pp-preset-check" aria-hidden="true">✓</span>' +
+          '</button>'
+        ).join('') +
+        '</div><div class="agx-pp-sep"></div>'
+      : '';
+
+    pop.innerHTML =
+      '<div class="agx-pp-head">' +
+        '<span class="agx-pp-title">' + PENDING_BOOKMARK_SVG + '<span>' + escapeHtml(t('pendingPopoverTitle')) + '</span></span>' +
+        '<button type="button" class="agx-pp-settings" data-pp-settings>' + escapeHtml(t('pendingSettingsBtn')) + '</button>' +
+      '</div>' +
+      presetsHtml +
+      '<div class="agx-pp-input-wrap">' +
+        '<input type="text" class="agx-pp-input" maxlength="200" placeholder="' + escapeHtml(t('pendingInputPlaceholder')) + '" />' +
+      '</div>' +
+      '<div class="agx-pp-sep"></div>' +
+      '<button type="button" class="agx-pp-clear" data-pp-clear>' + escapeHtml(t('pendingClearBtn')) + '</button>';
+
+    const input = pop.querySelector('.agx-pp-input');
+    if (input) input.value = entry.note || '';
+
+    pop.hidden = false;
+    const popW = pop.offsetWidth || 228;
+    const popH = pop.offsetHeight || 190;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let left = 24;
+    let top = 24;
+    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+      left = Math.max(8, Math.min(vw - popW - 8, point.x + 6));
+      top = Math.max(8, Math.min(vh - popH - 8, point.y + 6));
+    } else if (anchorEl?.getBoundingClientRect) {
+      const ar = anchorEl.getBoundingClientRect();
+      left = Math.max(8, Math.min(vw - popW - 8, ar.right - popW));
+      top = ar.top - popH - 8;
+      if (top < 8) top = Math.min(vh - popH - 8, ar.bottom + 8);
+    }
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+
+    pop.querySelector('[data-pp-settings]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closePendingPopover(true);
+      state.settingsTab = 'general';
+      openPluginSettings(() => {
+        requestAnimationFrame(() => {
+          const sec = document.querySelector('[data-agx-section="session-status"]');
+          if (sec) {
+            try { sec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch {}
+          }
+        });
+      });
+    });
+    pop.querySelector('[data-pp-clear]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (pendingNoteSaveTimer) {
+        clearTimeout(pendingNoteSaveTimer);
+        pendingNoteSaveTimer = 0;
+      }
+      clearPendingTask(cid);
+      closePendingPopover(false);
+    });
+    pop.querySelectorAll('[data-pp-preset]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const idx = Number(btn.getAttribute('data-pp-preset'));
+        const presetTxt = presets[idx];
+        if (typeof presetTxt !== 'string') return;
+        // 标签类型与备注独立：切换标签不写入下方备注输入框
+        selectedTag = selectedTag === presetTxt ? '' : presetTxt;
+        pop.dataset.selectedTag = selectedTag;
+        pop.querySelectorAll('[data-pp-preset]').forEach((b, i) => {
+          b.dataset.active = presets[i] === selectedTag ? 'true' : 'false';
+        });
+        upsertPendingTask(cid, { tag: selectedTag, note: input ? input.value : '' }, true);
+      });
+    });
+    if (input) {
+      input.addEventListener('input', () => {
+        if (pendingNoteSaveTimer) clearTimeout(pendingNoteSaveTimer);
+        pendingNoteSaveTimer = setTimeout(() => {
+          pendingNoteSaveTimer = 0;
+          if (activePendingPopoverCid !== cid || !state.settings.pendingTasks?.[cid]) return;
+          upsertPendingTask(cid, { tag: selectedTag, note: input.value }, true);
+        }, 280);
+      });
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (pendingNoteSaveTimer) {
+            clearTimeout(pendingNoteSaveTimer);
+            pendingNoteSaveTimer = 0;
+          }
+          upsertPendingTask(cid, { tag: selectedTag, note: input.value }, true);
+          closePendingPopover(false);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closePendingPopover(true);
+        }
+      });
+      setTimeout(() => {
+        if (!pop.hidden && input.isConnected) {
+          input.focus();
+          const len = input.value.length;
+          try { input.setSelectionRange(len, len); } catch {}
+        }
+      }, 0);
+    }
+  }
+
+  function closePendingMenu() {
+    activePendingMenuCid = '';
+    const menu = document.getElementById(PENDING_MENU_ID);
+    if (menu) menu.hidden = true;
+  }
+
+  function openPendingMenu(cid, row, x, y) {
+    if (!cid || !state.settings.masterEnabled || !state.settings.sessionStatusEnhance) return;
+    closeContextMenu();
+    closePendingPopover(false);
+    hidePendingTooltip();
+    activePendingMenuCid = cid;
+    const entry = state.settings.pendingTasks?.[cid];
+    if (!entry) return;
+
+    let menu = document.getElementById(PENDING_MENU_ID);
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.id = PENDING_MENU_ID;
+      menu.setAttribute('role', 'menu');
+      document.body.appendChild(menu);
+    }
+    const previewText = [entry.tag, entry.note].filter(Boolean).join(' · ');
+    const notePreview = previewText ? ('<div class="agx-pm-note" title="' + escapeHtml(previewText) + '">' + escapeHtml(previewText) + '</div>') : '';
+    menu.innerHTML =
+      notePreview +
+      '<button type="button" class="agx-pm-item" role="menuitem" data-pm-edit>' + PENDING_BOOKMARK_SVG + '<span>' + escapeHtml(t('pendingMenuEdit')) + '</span></button>' +
+      '<button type="button" class="agx-pm-item agx-pm-danger" role="menuitem" data-pm-clear><span>×</span><span>' + escapeHtml(t('pendingMenuClear')) + '</span></button>' +
+      '<div class="agx-pm-foot">' + escapeHtml(t('pendingClearAllHint')) + '</div>';
+
+    menu.hidden = false;
+    const mw = menu.offsetWidth || 210;
+    const mh = menu.offsetHeight || 110;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    menu.style.left = Math.round(Math.max(8, Math.min(vw - mw - 8, x + 2))) + 'px';
+    menu.style.top = Math.round(Math.max(8, Math.min(vh - mh - 8, y + 2))) + 'px';
+
+    menu.querySelector('[data-pm-edit]')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closePendingMenu();
+      openPendingPopover(cid, row, { x, y });
+    });
+    menu.querySelector('[data-pm-clear]')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closePendingMenu();
+      clearPendingTask(cid);
+    });
+  }
+
+  function syncPendingButton() {
+    const cfg = state.settings;
+    if (!cfg.masterEnabled || !cfg.sessionStatusEnhance) {
+      document.querySelectorAll('.agx-pending-btn').forEach(el => el.remove());
+      closePendingPopover(false);
+      return;
+    }
+    const containers = findComposerContainers();
+    const { conversationId } = getSessionContextIds();
+    const mainBox = conversationId ? containers.find(isMainComposerContainer) : null;
+    if (!mainBox) {
+      document.querySelectorAll('.agx-pending-btn').forEach(el => el.remove());
+      if (activePendingPopoverCid && !document.querySelector('[data-testid="conversation-row-sidebar"][data-cascade-id="' + activePendingPopoverCid + '"]')) {
+        closePendingPopover(false);
+      }
+      return;
+    }
+
+    const actions = findComposerActions(mainBox);
+    if (!actions) {
+      document.querySelectorAll('.agx-pending-btn').forEach(el => el.remove());
+      return;
+    }
+    const cid = ensureComposerId(mainBox);
+    document.querySelectorAll('.agx-pending-btn').forEach(el => {
+      if (el.dataset.agxFor !== cid || el.parentElement !== actions) el.remove();
+    });
+
+    let btn = actions.querySelector('.agx-pending-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agx-pending-btn';
+      btn.dataset.agxOwned = 'true';
+      btn.dataset.agxFor = cid;
+      btn.innerHTML = PENDING_BTN_SVG;
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const liveCid = getSessionContextIds().conversationId;
+        if (!liveCid) return;
+        const exists = Boolean(state.settings.pendingTasks?.[liveCid]);
+        if (!exists) {
+          // 首次点击自动加入待处理状态并弹出备注选择与输入框
+          upsertPendingTask(liveCid, { tag: '', note: '' }, false);
+          openPendingPopover(liveCid, btn);
+        } else if (activePendingPopoverCid === liveCid && !document.getElementById(PENDING_POPOVER_ID)?.hidden) {
+          closePendingPopover(true);
+        } else {
+          openPendingPopover(liveCid, btn);
+        }
+      });
+    } else {
+      btn.dataset.agxFor = cid;
+    }
+
+    const anchorAfterEnhance = actions.querySelector('.agx-enhance-btn');
+    const desiredNext = anchorAfterEnhance ? anchorAfterEnhance.nextElementSibling : actions.firstElementChild;
+    if (btn.parentElement !== actions || (anchorAfterEnhance ? btn.previousElementSibling !== anchorAfterEnhance : actions.firstElementChild !== btn)) {
+      if (desiredNext !== btn) actions.insertBefore(btn, desiredNext);
+    }
+
+    const isPending = Boolean(cfg.pendingTasks?.[conversationId]);
+    btn.dataset.active = isPending ? 'true' : 'false';
+    const label = isPending ? t('pendingMarkedBtnTip') : t('pendingMarkBtnTip');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+
+  function syncSessionStatusUI() {
+    const cfg = state.settings;
+    const rows = document.querySelectorAll('[data-testid="conversation-row-sidebar"][data-cascade-id]');
+    if (!cfg.masterEnabled || !cfg.sessionStatusEnhance) {
+      rows.forEach(row => {
+        if (row.hasAttribute('data-agx-status')) row.removeAttribute('data-agx-status');
+        if (row.hasAttribute('data-agx-pending')) row.removeAttribute('data-agx-pending');
+        row.querySelector('.agx-row-active-arrow')?.remove();
+        row.querySelector('.agx-row-pending-badge')?.remove();
+      });
+      closePendingMenu();
+      hidePendingTooltip();
+      return;
+    }
+
+    const { store } = findHostStores();
+    const st = store?.getState?.() || null;
+    const activeCid = getActiveConversationId(st);
+    if (activeCid && activeCid !== lastObservedActiveCid) {
+      recentlyCompletedIds.delete(activeCid);
+      lastObservedActiveCid = activeCid;
+    }
+
+    const summaries = st?.trajectorySummaries?.summaries;
+    const pendingTasks = (cfg.pendingTasks && typeof cfg.pendingTasks === 'object') ? cfg.pendingTasks : {};
+    const clearedOnReply = [];
+
+    if (summaries && typeof summaries === 'object') {
+      for (const [cid, summary] of Object.entries(summaries)) {
+        const rawState = classifyRawSummaryState(st, cid, summary);
+        if (rawState === 'killed') {
+          prevRunStateById.delete(cid);
+          recentlyCompletedIds.delete(cid);
+        } else {
+          if (rawState === 'running' || rawState === 'attention') {
+            recentlyCompletedIds.delete(cid);
+          } else {
+            const prev = prevRunStateById.get(cid);
+            if (prev === 'running' || prev === 'attention') {
+              recentlyCompletedIds.add(cid);
+            }
+          }
+          prevRunStateById.set(cid, rawState);
+        }
+
+        if (cfg.pendingAutoClearOnReply && pendingTasks[cid] && summary) {
+          const curInputMs = protoTsToMs(summary.lastUserInputTime);
+          const baseMs = Number(pendingTasks[cid].baselineUserInputMs) || 0;
+          const createdAt = Number(pendingTasks[cid].createdAt) || 0;
+          if (curInputMs > 0 && (baseMs > 0 ? curInputMs > baseMs : curInputMs >= createdAt - 10000)) {
+            clearedOnReply.push(cid);
+          }
+        }
+      }
+    }
+
+    if (clearedOnReply.length) {
+      const nextTasks = { ...pendingTasks };
+      for (const cid of clearedOnReply) delete nextTasks[cid];
+      if (activePendingPopoverCid && clearedOnReply.includes(activePendingPopoverCid)) {
+        closePendingPopover(false);
+      }
+      saveSettings({ ...state.settings, pendingTasks: nextTasks });
+      return;
+    }
+
+    const scroller = document.querySelector('[data-sidebar-scroll-container="true"]');
+    if (scroller && scroller !== sidebarScrollTarget) {
+      if (sidebarScrollTarget) {
+        sidebarScrollTarget.removeEventListener('scroll', onSidebarScroll);
+      }
+      sidebarScrollTarget = scroller;
+      sidebarScrollTarget.addEventListener('scroll', onSidebarScroll, { passive: true });
+    }
+
+    rows.forEach(row => {
+      const cid = row.getAttribute('data-cascade-id') || '';
+      if (!cid) return;
+      const runState = st ? computeConversationRunState(st, cid, activeCid) : 'idle';
+      const isPending = Boolean(pendingTasks[cid]);
+      if (row.dataset.agxStatus !== runState) row.dataset.agxStatus = runState;
+      const pendingStr = isPending ? 'true' : 'false';
+      if (row.dataset.agxPending !== pendingStr) row.dataset.agxPending = pendingStr;
+
+      const isSelected = row.getAttribute('data-selected') === 'true' || (Boolean(activeCid) && cid === activeCid);
+      let arrow = row.querySelector('.agx-row-active-arrow');
+      if (isSelected) {
+        if (!arrow) {
+          arrow = document.createElement('span');
+          arrow.className = 'agx-row-active-arrow';
+          arrow.dataset.agxOwned = 'true';
+          arrow.innerHTML = '<svg width="8" height="8" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M2.5 1.7a.75.75 0 0 1 1.15-.64l4.9 3.3a.75.75 0 0 1 0 1.28l-4.9 3.3A.75.75 0 0 1 2.5 8.3V1.7z"/></svg>';
+        }
+        if (arrow.parentElement !== row || row.firstElementChild !== arrow) {
+          row.insertBefore(arrow, row.firstChild);
+        }
+      } else if (arrow) {
+        arrow.remove();
+      }
+
+      let badge = row.querySelector('.agx-row-pending-badge');
+      if (isPending) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'agx-row-pending-badge';
+          badge.dataset.agxOwned = 'true';
+          badge.innerHTML = PENDING_BOOKMARK_SVG;
+          const tail = row.lastElementChild;
+          if (tail && tail.tagName !== 'A') row.insertBefore(badge, tail);
+          else row.appendChild(badge);
+        }
+      } else if (badge) {
+        badge.remove();
+        if (hoveredPendingRow === row) hidePendingTooltip();
+      }
+    });
+  }
+
+  function scheduleSessionStatusSync() {
+    if (sessionStatusRaf) return;
+    sessionStatusRaf = requestAnimationFrame(() => {
+      sessionStatusRaf = 0;
+      syncSessionStatusUI();
+      syncPendingButton();
+    });
+  }
+
+  function onSidebarScroll() {
+    hidePendingTooltip();
+    closePendingMenu();
+    if (sidebarScrollTimer) clearTimeout(sidebarScrollTimer);
+    sidebarScrollTimer = setTimeout(() => {
+      sidebarScrollTimer = null;
+      scheduleSessionStatusSync();
+    }, 60);
+  }
+
+  function ensureSessionStatusWatch() {
+    if (sessionStatusReduxSub) return;
+    const { store } = findHostStores();
+    if (!store || typeof store.subscribe !== 'function') return;
+    try {
+      sessionStatusReduxSub = store.subscribe(() => {
+        scheduleSessionStatusSync();
+      });
+    } catch {}
+  }
+
+  const onSidebarRowClick = (e) => {
+    const row = e.target?.closest?.('[data-testid="conversation-row-sidebar"][data-cascade-id]');
+    if (!row) return;
+    const cid = row.getAttribute('data-cascade-id') || '';
+    if (cid && recentlyCompletedIds.has(cid)) {
+      recentlyCompletedIds.delete(cid);
+      scheduleSessionStatusSync();
+    }
+  };
+
+  const onPendingHoverOver = (e) => {
+    if (!state.settings.masterEnabled || !state.settings.sessionStatusEnhance) return;
+    const row = e.target?.closest?.('[data-testid="conversation-row-sidebar"][data-agx-pending="true"]');
+    if (!row) return;
+    if (hoveredPendingRow === row) return;
+    const cid = row.getAttribute('data-cascade-id') || '';
+    if (cid) showPendingTooltip(row, cid);
+  };
+
+  const onPendingHoverOut = (e) => {
+    if (!hoveredPendingRow) return;
+    const nextRow = e.relatedTarget?.closest?.('[data-testid="conversation-row-sidebar"][data-agx-pending="true"]');
+    if (nextRow === hoveredPendingRow) return;
+    if (!nextRow) hidePendingTooltip();
+  };
+
+  const onPendingContextMenu = (e) => {
+    if (e.shiftKey || !state.settings.masterEnabled || !state.settings.sessionStatusEnhance) {
+      closePendingMenu();
+      return;
+    }
+    const row = e.target?.closest?.('[data-testid="conversation-row-sidebar"][data-agx-pending="true"]');
+    if (!row) {
+      closePendingMenu();
+      return;
+    }
+    const cid = row.getAttribute('data-cascade-id') || '';
+    if (!cid || !state.settings.pendingTasks?.[cid]) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    openPendingMenu(cid, row, e.clientX, e.clientY);
+  };
+
+  const onDocMouseDownPending = (e) => {
+    if (e.button === 2) return;
+    if (activePendingMenuCid && !e.target?.closest?.('#' + PENDING_MENU_ID)) {
+      closePendingMenu();
+    }
+    if (activePendingPopoverCid && !e.target?.closest?.('#' + PENDING_POPOVER_ID) && !e.target?.closest?.('.agx-pending-btn')) {
+      closePendingPopover(true);
+    }
+  };
+
+  const onDocKeyPending = (e) => {
+    if (e.key === 'Escape') {
+      if (activePendingMenuCid) closePendingMenu();
+      if (activePendingPopoverCid) closePendingPopover(true);
+      hidePendingTooltip();
+    }
+  };
+
   window.__antigravityXSkillsResult = (payload) => {
     if (!payload || typeof payload !== 'object') return;
     state.skills.loading = false;
@@ -7757,8 +9128,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     const hashIdx = src.indexOf('#');
     const clean = hashIdx >= 0 ? src.slice(0, hashIdx) : src;
     const frag = hashIdx >= 0 ? src.slice(hashIdx) : '';
-    const lineMatch = frag.match(/^#L([0-9]+)/i);
-    const line = lineMatch ? parseInt(lineMatch[1], 10) || 0 : 0;
+    const lineMatch = frag.match(/^#L?([0-9]+)/i);
+    let line = lineMatch ? parseInt(lineMatch[1], 10) || 0 : 0;
 
     let path = clean;
     if (path.toLowerCase().startsWith('file://')) {
@@ -7776,6 +9147,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       if (ft.includes('/') || ft.includes(bs)) path = ft;
     }
     if (!path || (!path.includes('/') && !path.includes(bs))) return null;
+    if (!line) {
+      // 兼容 path/to/File.kt:42 或 path/to/File.kt:42:5（前缀 >= 3 避免误切 Windows 盘符 d:）
+      const colonLine = path.match(/^(.*[^\\\\/]):([0-9]+):[0-9]+$/) || path.match(/^(.*[^\\\\/]):([0-9]+)$/);
+      if (colonLine && colonLine[1].length >= 3) {
+        line = parseInt(colonLine[2], 10) || 0;
+        path = colonLine[1];
+      }
+    }
 
     const hadTrailingSlash = path.length > 1 && (path.endsWith('/') || path.endsWith(bs));
     let normalized = path.split(bs).join('/');
@@ -7906,12 +9285,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
 
   function openCustomOpenWithSettings(targetKind) {
     state.settingsTab = 'general';
-    state.ctxPicker.open = true;
     state.ctxPicker.error = '';
     state.ctxPicker.manualTarget = targetKind === 'url' ? 'url' : 'file';
-    if (!state.ctxPicker.allApps.length) {
-      requestAllLocalApps();
-    }
     openPluginSettings();
   }
 
@@ -7949,7 +9324,8 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
             action: 'openCustomApp',
             customAppId: app.id,
             targetType: target.kind,
-            target: target.kind === 'url' ? target.url : target.path
+            target: target.kind === 'url' ? target.url : target.path,
+            line: target.kind === 'file' ? target.line : 0
           })
         }))
       });
@@ -8374,6 +9750,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   }
 
   function ensureMounted() {
+    document.documentElement.dataset.agxScheme = resolveScheme();
     const cfg = state.settings;
     const settingsBtn = document.querySelector('[data-testid="settings-button"]');
     const mountTarget = findCardMountTarget(settingsBtn);
@@ -8409,9 +9786,13 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     }
     syncBeam();
     syncComposerBorder();
+    ensureOrchestratorPrefWatch();
     syncModelRail();
     syncEnhancer();
+    syncPendingButton();
     syncSkillBar();
+    ensureSessionStatusWatch();
+    syncSessionStatusUI();
     ensureSettingsEntry();
     maybeSilentSyncContextQuotaIndicator();
     maybeAutoCheckUpdate();
@@ -8433,7 +9814,14 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       m.target?.id === EFFORT_POPOVER_ID || m.target?.closest?.('#' + EFFORT_POPOVER_ID) ||
       m.target?.id === CONTEXT_MENU_ID || m.target?.closest?.('#' + CONTEXT_MENU_ID) ||
       m.target?.id === CONTEXT_TOAST_ID || m.target?.closest?.('#' + CONTEXT_TOAST_ID) ||
-      m.target?.closest?.('[data-agx-owned="true"]')
+      m.target?.id === PENDING_TOOLTIP_ID || m.target?.closest?.('#' + PENDING_TOOLTIP_ID) ||
+      m.target?.id === PENDING_POPOVER_ID || m.target?.closest?.('#' + PENDING_POPOVER_ID) ||
+      m.target?.id === PENDING_MENU_ID || m.target?.closest?.('#' + PENDING_MENU_ID) ||
+      m.target?.closest?.('[data-agx-owned="true"]') ||
+      (() => {
+        const touched = Array.from(m.addedNodes || []).concat(Array.from(m.removedNodes || []));
+        return touched.length > 0 && touched.every(n => n?.dataset?.agxOwned === 'true');
+      })()
     )) {
       return;
     }
@@ -8455,6 +9843,7 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
       schemeRaf = 0;
       const el = document.getElementById(WIDGET_ID);
       const scheme = resolveScheme();
+      document.documentElement.dataset.agxScheme = scheme;
       if (el && el.dataset.scheme !== scheme) {
         el.dataset.scheme = scheme;
         renderWidget(el, true);
@@ -8497,10 +9886,16 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
   };
   document.addEventListener('click', onDocClickCloseModel, true);
   document.addEventListener('keydown', onDocKeyCloseModel, true);
+  document.addEventListener('contextmenu', onPendingContextMenu, true);
   document.addEventListener('contextmenu', onConversationContextMenu, true);
   document.addEventListener('mousedown', onDocMouseDownCloseContext, true);
+  document.addEventListener('mousedown', onDocMouseDownPending, true);
+  document.addEventListener('mouseover', onPendingHoverOver, true);
+  document.addEventListener('mouseout', onPendingHoverOut, true);
+  document.addEventListener('click', onSidebarRowClick, true);
   document.addEventListener('scroll', onDocScrollCloseContext, true);
   document.addEventListener('keydown', onDocKeyContextMenu, true);
+  document.addEventListener('keydown', onDocKeyPending, true);
   window.addEventListener('resize', closeContextMenu);
   window.addEventListener('blur', closeContextMenu);
 
@@ -8518,13 +9913,39 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     window.removeEventListener('blur', onPointerGone);
     document.removeEventListener('click', onDocClickCloseModel, true);
     document.removeEventListener('keydown', onDocKeyCloseModel, true);
+    document.removeEventListener('contextmenu', onPendingContextMenu, true);
     document.removeEventListener('contextmenu', onConversationContextMenu, true);
     document.removeEventListener('mousedown', onDocMouseDownCloseContext, true);
+    document.removeEventListener('mousedown', onDocMouseDownPending, true);
+    document.removeEventListener('mouseover', onPendingHoverOver, true);
+    document.removeEventListener('mouseout', onPendingHoverOut, true);
+    document.removeEventListener('click', onSidebarRowClick, true);
     document.removeEventListener('scroll', onDocScrollCloseContext, true);
     document.removeEventListener('keydown', onDocKeyContextMenu, true);
+    document.removeEventListener('keydown', onDocKeyPending, true);
     window.removeEventListener('resize', closeContextMenu);
     window.removeEventListener('blur', closeContextMenu);
     closeContextMenu();
+    closePendingPopover(false);
+    closePendingMenu();
+    hidePendingTooltip();
+    if (sessionStatusRaf) cancelAnimationFrame(sessionStatusRaf);
+    sessionStatusRaf = 0;
+    if (sidebarScrollTimer) clearTimeout(sidebarScrollTimer);
+    sidebarScrollTimer = null;
+    if (sidebarScrollTarget) {
+      sidebarScrollTarget.removeEventListener('scroll', onSidebarScroll);
+      sidebarScrollTarget = null;
+    }
+    try { sessionStatusReduxSub?.(); } catch {}
+    sessionStatusReduxSub = null;
+    prevRunStateById.clear();
+    recentlyCompletedIds.clear();
+    document.documentElement.removeAttribute('data-agx-scheme');
+    document.querySelectorAll('[data-agx-status], [data-agx-pending]').forEach(el => {
+      el.removeAttribute('data-agx-status');
+      el.removeAttribute('data-agx-pending');
+    });
     if (ctxToastTimer) clearTimeout(ctxToastTimer);
     ctxToastTimer = null;
     document.getElementById(CONTEXT_TOAST_ID)?.remove();
@@ -8539,10 +9960,18 @@ const INJECTED_CLIENT_SCRIPT = `(() => {
     pendingEnhanceByRequestId.clear();
     document.documentElement.removeAttribute('data-agx-silent-menu');
     document.documentElement.removeAttribute('data-agx-silent-settings');
+    if (orchSyncTimer) clearTimeout(orchSyncTimer);
+    orchSyncTimer = null;
+    try { orchPrefSub?.dispose?.(); } catch {}
+    orchPrefSub = null;
+    hostReduxStore = null;
+    hostPrefStore = null;
+    lastOrchPrefSig = '';
     cleanupModelRail();
     document.querySelectorAll('[data-agx-owned="true"]').forEach(el => el.remove());
     [COMPOSER_BORDER_ID, BEAM_CANVAS_ID, ENHANCE_BTN_ID, ENHANCE_UNDO_ID, SKILL_BAR_ID,
-     MODEL_RAIL_WRAP_ID, MAX_BADGE_ID, RAIL_SHOCKWAVE_ID].forEach(id => document.getElementById(id)?.remove());
+     MODEL_RAIL_WRAP_ID, MAX_BADGE_ID, RAIL_SHOCKWAVE_ID,
+     PENDING_TOOLTIP_ID, PENDING_POPOVER_ID, PENDING_MENU_ID].forEach(id => document.getElementById(id)?.remove());
     if (skillNoteTimer) clearTimeout(skillNoteTimer);
     skillNoteTimer = null;
     document.getElementById(SETTINGS_NAV_ID)?.remove();
@@ -9199,8 +10628,16 @@ function applySettingsFromClient(payload, source) {
     logLine('settings payload ignored: invalid JSON');
     return;
   }
-  if (patch && typeof patch === 'object' && 'customOpenApps' in patch) {
-    patch = { ...patch, customOpenApps: normalizeCustomOpenApps(patch.customOpenApps) };
+  if (patch && typeof patch === 'object') {
+    if ('customOpenApps' in patch) {
+      patch = { ...patch, customOpenApps: normalizeCustomOpenApps(patch.customOpenApps) };
+    }
+    if ('pendingPresetNotes' in patch) {
+      patch = { ...patch, pendingPresetNotes: normalizePendingPresetNotes(patch.pendingPresetNotes) };
+    }
+    if ('pendingTasks' in patch) {
+      patch = { ...patch, pendingTasks: normalizePendingTasks(patch.pendingTasks) };
+    }
   }
   const saved = writeHostSettings(patch);
   if (!saved) return;
@@ -9234,26 +10671,27 @@ const MAC_APP_SPECS = [
   // 开发软件与编辑器
   { id: 'vscode', name: 'VS Code', bundles: ['Visual Studio Code.app'], cliRel: ['Contents/Resources/app/bin/code'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
   { id: 'vscode-insiders', name: 'VS Code Insiders', bundles: ['Visual Studio Code - Insiders.app'], cliRel: ['Contents/Resources/app/bin/code-insiders'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+  { id: 'vscodium', name: 'VSCodium', bundles: ['VSCodium.app'], cliRel: ['Contents/Resources/app/bin/codium'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
   { id: 'cursor', name: 'Cursor', bundles: ['Cursor.app'], cliRel: ['Contents/Resources/app/bin/cursor'], cliStyle: 'goto', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'] },
   { id: 'windsurf', name: 'Windsurf', bundles: ['Windsurf.app'], cliRel: ['Contents/Resources/app/bin/windsurf'], cliStyle: 'goto', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'] },
   { id: 'trae', name: 'Trae', bundles: ['Trae.app'], cliRel: ['Contents/Resources/app/bin/trae'], cliStyle: 'goto', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'] },
   { id: 'zed', name: 'Zed', bundles: ['Zed.app'], cliRel: ['Contents/MacOS/cli'], cliStyle: 'colon', category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'rust', 'general'] },
-  { id: 'xcode', name: 'Xcode', bundles: ['Xcode.app'], category: 'ide', iconKey: 'xcode', tags: ['apple', 'swift', 'objc', 'c', 'code'] },
-  { id: 'android-studio', name: 'Android Studio', bundles: ['Android Studio.app', 'Android Studio Preview.app'], category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'gradle', 'code'] },
-  { id: 'deveco-studio', name: 'DevEco Studio', bundles: ['DevEco-Studio.app', 'DevEco Studio.app'], category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'] },
-  { id: 'webstorm', name: 'WebStorm', bundles: ['WebStorm.app'], category: 'ide', iconKey: 'jetbrains', tags: ['web', 'js', 'ts', 'code'] },
-  { id: 'idea', name: 'IntelliJ IDEA', bundles: ['IntelliJ IDEA.app', 'IntelliJ IDEA Ultimate.app', 'IntelliJ IDEA CE.app'], category: 'ide', iconKey: 'jetbrains', tags: ['java', 'kotlin', 'android', 'code'] },
-  { id: 'pycharm', name: 'PyCharm', bundles: ['PyCharm.app', 'PyCharm CE.app'], category: 'ide', iconKey: 'jetbrains', tags: ['python', 'code'] },
-  { id: 'goland', name: 'GoLand', bundles: ['GoLand.app'], category: 'ide', iconKey: 'jetbrains', tags: ['go', 'code'] },
-  { id: 'rustrover', name: 'RustRover', bundles: ['RustRover.app'], category: 'ide', iconKey: 'jetbrains', tags: ['rust', 'code'] },
-  { id: 'clion', name: 'CLion', bundles: ['CLion.app'], category: 'ide', iconKey: 'jetbrains', tags: ['c', 'cpp', 'code'] },
-  { id: 'phpstorm', name: 'PhpStorm', bundles: ['PhpStorm.app'], category: 'ide', iconKey: 'jetbrains', tags: ['php', 'web', 'code'] },
-  { id: 'rider', name: 'Rider', bundles: ['Rider.app'], category: 'ide', iconKey: 'jetbrains', tags: ['dotnet', 'csharp', 'code'] },
+  { id: 'xcode', name: 'Xcode', bundles: ['Xcode.app'], cliAbs: ['/usr/bin/xed'], cliRel: ['Contents/Developer/usr/bin/xed'], cliStyle: 'line', category: 'ide', iconKey: 'xcode', tags: ['apple', 'swift', 'objc', 'c', 'code'] },
+  { id: 'android-studio', name: 'Android Studio', bundles: ['Android Studio.app', 'Android Studio Preview.app'], cliRel: ['Contents/MacOS/studio'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'gradle', 'code'] },
+  { id: 'deveco-studio', name: 'DevEco Studio', bundles: ['DevEco-Studio.app', 'DevEco Studio.app'], cliRel: ['Contents/MacOS/devecostudio'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'] },
+  { id: 'webstorm', name: 'WebStorm', bundles: ['WebStorm.app'], cliRel: ['Contents/MacOS/webstorm'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['web', 'js', 'ts', 'code'] },
+  { id: 'idea', name: 'IntelliJ IDEA', bundles: ['IntelliJ IDEA.app', 'IntelliJ IDEA Ultimate.app', 'IntelliJ IDEA CE.app'], cliRel: ['Contents/MacOS/idea'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['java', 'kotlin', 'android', 'code'] },
+  { id: 'pycharm', name: 'PyCharm', bundles: ['PyCharm.app', 'PyCharm CE.app'], cliRel: ['Contents/MacOS/pycharm'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['python', 'code'] },
+  { id: 'goland', name: 'GoLand', bundles: ['GoLand.app'], cliRel: ['Contents/MacOS/goland'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['go', 'code'] },
+  { id: 'rustrover', name: 'RustRover', bundles: ['RustRover.app'], cliRel: ['Contents/MacOS/rustrover'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['rust', 'code'] },
+  { id: 'clion', name: 'CLion', bundles: ['CLion.app'], cliRel: ['Contents/MacOS/clion'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['c', 'cpp', 'code'] },
+  { id: 'phpstorm', name: 'PhpStorm', bundles: ['PhpStorm.app'], cliRel: ['Contents/MacOS/phpstorm'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['php', 'web', 'code'] },
+  { id: 'rider', name: 'Rider', bundles: ['Rider.app'], cliRel: ['Contents/MacOS/rider'], cliStyle: 'jetbrains', category: 'ide', iconKey: 'jetbrains', tags: ['dotnet', 'csharp', 'code'] },
   { id: 'fleet', name: 'Fleet', bundles: ['Fleet.app'], category: 'ide', iconKey: 'jetbrains', tags: ['code', 'general'] },
   { id: 'sublime', name: 'Sublime Text', bundles: ['Sublime Text.app'], cliRel: ['Contents/SharedSupport/bin/subl'], cliStyle: 'colon', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'] },
-  { id: 'nova', name: 'Nova', bundles: ['Nova.app'], category: 'ide', iconKey: 'editor', tags: ['web', 'code'] },
-  { id: 'coteditor', name: 'CotEditor', bundles: ['CotEditor.app'], category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
-  { id: 'bbedit', name: 'BBEdit', bundles: ['BBEdit.app'], category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
+  { id: 'nova', name: 'Nova', bundles: ['Nova.app'], cliRel: ['Contents/SharedSupport/nova'], cliAbs: ['/usr/local/bin/nova'], cliStyle: 'colon', category: 'ide', iconKey: 'editor', tags: ['web', 'code'] },
+  { id: 'coteditor', name: 'CotEditor', bundles: ['CotEditor.app'], cliRel: ['Contents/SharedSupport/bin/cot'], cliAbs: ['/usr/local/bin/cot'], cliStyle: 'line', category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
+  { id: 'bbedit', name: 'BBEdit', bundles: ['BBEdit.app'], cliRel: ['Contents/Helpers/bbedit_tool'], cliAbs: ['/usr/local/bin/bbedit'], cliStyle: 'plus', category: 'ide', iconKey: 'editor', tags: ['text', 'code'] },
   { id: 'typora', name: 'Typora', bundles: ['Typora.app'], category: 'ide', iconKey: 'markdown', tags: ['markdown'] },
   { id: 'obsidian', name: 'Obsidian', bundles: ['Obsidian.app'], category: 'ide', iconKey: 'obsidian', tags: ['markdown'] },
   { id: 'textedit', name: 'TextEdit', bundles: ['TextEdit.app'], category: 'ide', iconKey: 'textedit', tags: ['text', 'fallback'] },
@@ -9340,13 +10778,14 @@ function scanMacBundles() {
     }
     if (!matchedPath) continue;
     let cliBin = '';
-    if (Array.isArray(spec.cliRel)) {
-      for (const rel of spec.cliRel) {
-        const cand = join(matchedPath, rel);
-        if (existsSync(cand)) {
-          cliBin = cand;
-          break;
-        }
+    const cliCandidates = [
+      ...(Array.isArray(spec.cliRel) ? spec.cliRel.map(rel => join(matchedPath, rel)) : []),
+      ...(Array.isArray(spec.cliAbs) ? spec.cliAbs : [])
+    ];
+    for (const cand of cliCandidates) {
+      if (existsSync(cand)) {
+        cliBin = cand;
+        break;
       }
     }
     apps.push({
@@ -9513,14 +10952,17 @@ function scanWinApps() {
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const specs = [
-    { id: 'vscode', name: 'VS Code', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Microsoft VS Code', 'Code.exe'), join(pf, 'Microsoft VS Code', 'Code.exe')] },
-    { id: 'cursor', name: 'Cursor', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'cursor', 'Cursor.exe')] },
-    { id: 'windsurf', name: 'Windsurf', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Windsurf', 'Windsurf.exe')] },
-    { id: 'trae', name: 'Trae', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Trae', 'Trae.exe')] },
-    { id: 'android-studio', name: 'Android Studio', category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'code'], paths: [join(pf, 'Android', 'Android Studio', 'bin', 'studio64.exe')] },
-    { id: 'deveco-studio', name: 'DevEco Studio', category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'], paths: [join(pf, 'Huawei', 'DevEco Studio', 'bin', 'devecostudio64.exe')] },
-    { id: 'sublime', name: 'Sublime Text', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'], paths: [join(pf, 'Sublime Text', 'sublime_text.exe'), join(pf, 'Sublime Text 3', 'sublime_text.exe')] },
-    { id: 'notepadpp', name: 'Notepad++', category: 'ide', iconKey: 'editor', tags: ['text', 'code', 'fallback'], paths: [join(pf, 'Notepad++', 'notepad++.exe'), join(pf86, 'Notepad++', 'notepad++.exe')] },
+    { id: 'vscode', name: 'VS Code', cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Microsoft VS Code', 'Code.exe'), join(pf, 'Microsoft VS Code', 'Code.exe')] },
+    { id: 'vscode-insiders', name: 'VS Code Insiders', cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Microsoft VS Code Insiders', 'Code - Insiders.exe'), join(pf, 'Microsoft VS Code Insiders', 'Code - Insiders.exe')] },
+    { id: 'vscodium', name: 'VSCodium', cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'VSCodium', 'VSCodium.exe'), join(pf, 'VSCodium', 'VSCodium.exe')] },
+    { id: 'cursor', name: 'Cursor', cliStyle: 'goto', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'cursor', 'Cursor.exe')] },
+    { id: 'windsurf', name: 'Windsurf', cliStyle: 'goto', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Windsurf', 'Windsurf.exe')] },
+    { id: 'trae', name: 'Trae', cliStyle: 'goto', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'], paths: [join(localApp, 'Programs', 'Trae', 'Trae.exe')] },
+    { id: 'zed', name: 'Zed', cliStyle: 'colon', category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'rust', 'general'], paths: [join(localApp, 'Programs', 'Zed', 'Zed.exe'), join(localApp, 'Zed', 'Zed.exe'), join(pf, 'Zed', 'Zed.exe')] },
+    { id: 'android-studio', name: 'Android Studio', cliStyle: 'jetbrains', category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'code'], paths: [join(pf, 'Android', 'Android Studio', 'bin', 'studio64.exe'), join(pf, 'Android', 'Android Studio', 'bin', 'studio.exe')] },
+    { id: 'deveco-studio', name: 'DevEco Studio', cliStyle: 'jetbrains', category: 'ide', iconKey: 'deveco', tags: ['harmony', 'ets', 'arkts', 'code'], paths: [join(pf, 'Huawei', 'DevEco Studio', 'bin', 'devecostudio64.exe')] },
+    { id: 'sublime', name: 'Sublime Text', cliStyle: 'colon', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'], paths: [join(pf, 'Sublime Text', 'sublime_text.exe'), join(pf, 'Sublime Text 3', 'sublime_text.exe')] },
+    { id: 'notepadpp', name: 'Notepad++', cliStyle: 'npp', category: 'ide', iconKey: 'editor', tags: ['text', 'code', 'fallback'], paths: [join(pf, 'Notepad++', 'notepad++.exe'), join(pf86, 'Notepad++', 'notepad++.exe')] },
     { id: 'edge', name: 'Microsoft Edge', category: 'browser', iconKey: 'edge', tags: ['browser'], paths: [join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe')] },
     { id: 'chrome', name: 'Google Chrome', category: 'browser', iconKey: 'chrome', tags: ['browser'], paths: [join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'), join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'), join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe')] },
     { id: 'firefox', name: 'Firefox', category: 'browser', iconKey: 'firefox', tags: ['browser'], paths: [join(pf, 'Mozilla Firefox', 'firefox.exe'), join(pf86, 'Mozilla Firefox', 'firefox.exe')] },
@@ -9532,7 +10974,7 @@ function scanWinApps() {
   const apps = [];
   for (const spec of specs) {
     const hit = spec.paths.find(p => existsSync(p));
-    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: '' });
+    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: spec.cliStyle || '' });
   }
   return apps;
 }
@@ -9540,9 +10982,25 @@ function scanWinApps() {
 function scanLinuxApps() {
   const dirs = ['/usr/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), '/snap/bin'];
   const specs = [
-    { id: 'vscode', name: 'VS Code', bins: ['code'], category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
-    { id: 'cursor', name: 'Cursor', bins: ['cursor'], category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'] },
-    { id: 'zed', name: 'Zed', bins: ['zed', 'zeditor'], category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'general'] },
+    { id: 'vscode', name: 'VS Code', bins: ['code'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+    { id: 'vscode-insiders', name: 'VS Code Insiders', bins: ['code-insiders'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+    { id: 'vscodium', name: 'VSCodium', bins: ['codium'], cliStyle: 'goto', category: 'ide', iconKey: 'vscode', tags: ['code', 'web', 'general'] },
+    { id: 'cursor', name: 'Cursor', bins: ['cursor'], cliStyle: 'goto', category: 'ide', iconKey: 'cursor', tags: ['code', 'web', 'general'] },
+    { id: 'windsurf', name: 'Windsurf', bins: ['windsurf'], cliStyle: 'goto', category: 'ide', iconKey: 'windsurf', tags: ['code', 'web', 'general'] },
+    { id: 'trae', name: 'Trae', bins: ['trae'], cliStyle: 'goto', category: 'ide', iconKey: 'trae', tags: ['code', 'web', 'general'] },
+    { id: 'zed', name: 'Zed', bins: ['zed', 'zeditor'], cliStyle: 'colon', category: 'ide', iconKey: 'zed', tags: ['code', 'web', 'general'] },
+    { id: 'sublime', name: 'Sublime Text', bins: ['subl'], cliStyle: 'colon', category: 'ide', iconKey: 'sublime', tags: ['code', 'text', 'general'] },
+    { id: 'android-studio', name: 'Android Studio', bins: ['studio', 'studio.sh', 'android-studio'], cliStyle: 'line', category: 'ide', iconKey: 'android-studio', tags: ['android', 'kotlin', 'java', 'code'] },
+    { id: 'idea', name: 'IntelliJ IDEA', bins: ['idea', 'idea.sh', 'intellij-idea-ultimate', 'intellij-idea-community'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['java', 'kotlin', 'android', 'code'] },
+    { id: 'webstorm', name: 'WebStorm', bins: ['webstorm', 'webstorm.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['web', 'js', 'ts', 'code'] },
+    { id: 'pycharm', name: 'PyCharm', bins: ['pycharm', 'pycharm.sh', 'pycharm-community'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['python', 'code'] },
+    { id: 'goland', name: 'GoLand', bins: ['goland', 'goland.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['go', 'code'] },
+    { id: 'clion', name: 'CLion', bins: ['clion', 'clion.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['c', 'cpp', 'code'] },
+    { id: 'rustrover', name: 'RustRover', bins: ['rustrover', 'rustrover.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['rust', 'code'] },
+    { id: 'phpstorm', name: 'PhpStorm', bins: ['phpstorm', 'phpstorm.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['php', 'web', 'code'] },
+    { id: 'rider', name: 'Rider', bins: ['rider', 'rider.sh'], cliStyle: 'line', category: 'ide', iconKey: 'jetbrains', tags: ['dotnet', 'csharp', 'code'] },
+    { id: 'kate', name: 'Kate', bins: ['kate'], cliStyle: 'line', category: 'ide', iconKey: 'editor', tags: ['code', 'text', 'general'] },
+    { id: 'geany', name: 'Geany', bins: ['geany'], cliStyle: 'line', category: 'ide', iconKey: 'editor', tags: ['code', 'text', 'general'] },
     { id: 'chrome', name: 'Google Chrome', bins: ['google-chrome', 'google-chrome-stable'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
     { id: 'chromium', name: 'Chromium', bins: ['chromium', 'chromium-browser'], category: 'browser', iconKey: 'chrome', tags: ['browser'] },
     { id: 'firefox', name: 'Firefox', bins: ['firefox'], category: 'browser', iconKey: 'firefox', tags: ['browser'] },
@@ -9558,7 +11016,7 @@ function scanLinuxApps() {
       }
       if (hit) break;
     }
-    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: '' });
+    if (hit) apps.push({ id: spec.id, name: spec.name, category: spec.category, iconKey: spec.iconKey, tags: spec.tags, path: hit, cliBin: '', cliStyle: spec.cliStyle || '' });
   }
   return apps;
 }
@@ -9610,6 +11068,13 @@ function sanitizeLocalPath(raw) {
     str = join(homedir(), str.slice(2));
   }
   if (!str || str.includes('\0')) return null;
+  if (process.platform === 'win32') {
+    // Windows 下 explorer / cmd / rundll32 均要求反斜杠路径；非盘符/UNC 根目录同步去掉尾随反斜杠
+    str = normalize(str);
+    if (str.length > 3 && !/^\\\\[^\\]+\\[^\\]+\\?$/.test(str)) {
+      str = str.replace(/\\+$/, '');
+    }
+  }
   if (!existsSync(str)) return { missing: true, path: str };
   try {
     const st = statSync(str);
@@ -9619,12 +11084,136 @@ function sanitizeLocalPath(raw) {
   }
 }
 
-function spawnDetached(bin, args, winHide = true) {
-  const opts = { detached: true, stdio: 'ignore' };
+function spawnDetached(bin, args, winHide = true, extraOpts = null) {
+  const opts = { detached: true, stdio: 'ignore', ...(extraOpts || {}) };
   if (process.platform === 'win32' && winHide) opts.windowsHide = true;
   const child = spawn(bin, args, opts);
   child.once('error', (err) => logLine(`context spawn error (${bin}): ${err?.message || err}`));
   child.unref?.();
+}
+
+function buildEditorArgs(cliStyle, filePath, line) {
+  if (!(line > 0)) return [filePath];
+  if (cliStyle === 'jetbrains' || cliStyle === 'line') return ['--line', String(line), filePath];
+  if (cliStyle === 'goto') return ['-g', `${filePath}:${line}`];
+  if (cliStyle === 'colon') return [`${filePath}:${line}`];
+  if (cliStyle === 'npp') return [`-n${line}`, filePath];
+  if (cliStyle === 'plus') return [`+${line}`, filePath];
+  if (cliStyle === 'mate') return ['-l', String(line), filePath];
+  if (cliStyle === 'devenv') return ['/Edit', filePath, '/Command', `Edit.GoTo ${line}`];
+  return [filePath];
+}
+
+function inferEditorCli(appPath) {
+  const baseName = inferCustomAppName(appPath).toLowerCase();
+  const bundleBase = basename(String(appPath || '').trim().replace(/[\\/]+$/, '')).toLowerCase();
+  let cliStyle = '';
+  let cliRelList = [];
+  let cliAbsList = [];
+
+  if (process.platform === 'darwin' && /\.app$/i.test(appPath)) {
+    const matchedSpec = MAC_APP_SPECS.find(s =>
+      s.cliStyle && s.bundles.some(b => b.toLowerCase() === bundleBase)
+    );
+    if (matchedSpec) {
+      cliStyle = matchedSpec.cliStyle;
+      cliRelList = matchedSpec.cliRel || [];
+      cliAbsList = matchedSpec.cliAbs || [];
+    }
+  }
+
+  if (!cliStyle) {
+    if (/^(?:studio(?:64)?|android\s*studio.*|devecostudio(?:64)?|deveco.*|idea(?:64)?|intellij.*|webstorm(?:64)?|pycharm(?:64)?|goland(?:64)?|rustrover(?:64)?|clion(?:64)?|phpstorm(?:64)?|rider(?:64)?)$/.test(baseName)) {
+      cliStyle = 'jetbrains';
+    } else if (/^(?:xcode|xed|coteditor|cot|kate|geany)$/.test(baseName)) {
+      cliStyle = 'line';
+    } else if (/^(?:code(?:\s*-\s*insiders)?|visual\s*studio\s*code.*|vscodium|codium|cursor|windsurf|trae|kiro|positron)$/.test(baseName)) {
+      cliStyle = 'goto';
+    } else if (/^(?:sublime.*|subl|zed|zeditor|nova|lapce|hx|helix)$/.test(baseName)) {
+      cliStyle = 'colon';
+    } else if (baseName === 'notepad++') {
+      cliStyle = 'npp';
+    } else if (/^(?:bbedit|vim|gvim|nvim|emacs)$/.test(baseName)) {
+      cliStyle = 'plus';
+    } else if (/^(?:mate|textmate)$/.test(baseName)) {
+      cliStyle = 'mate';
+    } else if (baseName === 'devenv') {
+      cliStyle = 'devenv';
+    }
+  }
+
+  let cliBin = '';
+  if (cliStyle && process.platform === 'darwin') {
+    if (/\.app$/i.test(appPath)) {
+      if (!cliRelList.length && !cliAbsList.length) {
+        if (cliStyle === 'jetbrains') {
+          if (baseName.includes('deveco')) cliRelList = ['Contents/MacOS/devecostudio'];
+          else if (baseName.includes('android') || baseName.includes('studio')) cliRelList = ['Contents/MacOS/studio'];
+          else if (baseName.includes('webstorm')) cliRelList = ['Contents/MacOS/webstorm'];
+          else if (baseName.includes('pycharm')) cliRelList = ['Contents/MacOS/pycharm'];
+          else if (baseName.includes('goland')) cliRelList = ['Contents/MacOS/goland'];
+          else if (baseName.includes('rustrover')) cliRelList = ['Contents/MacOS/rustrover'];
+          else if (baseName.includes('clion')) cliRelList = ['Contents/MacOS/clion'];
+          else if (baseName.includes('phpstorm')) cliRelList = ['Contents/MacOS/phpstorm'];
+          else if (baseName.includes('rider')) cliRelList = ['Contents/MacOS/rider'];
+          else if (baseName.includes('idea') || baseName.includes('intellij')) cliRelList = ['Contents/MacOS/idea'];
+        } else if (cliStyle === 'line') {
+          if (baseName.includes('xcode')) {
+            cliRelList = ['Contents/Developer/usr/bin/xed'];
+            cliAbsList = ['/usr/bin/xed'];
+          } else if (baseName.includes('coteditor')) {
+            cliRelList = ['Contents/SharedSupport/bin/cot'];
+            cliAbsList = ['/usr/local/bin/cot'];
+          }
+        } else if (cliStyle === 'goto') {
+          if (baseName.includes('vscodium') || baseName === 'codium') cliRelList = ['Contents/Resources/app/bin/codium'];
+          else if (baseName.includes('cursor')) cliRelList = ['Contents/Resources/app/bin/cursor'];
+          else if (baseName.includes('windsurf')) cliRelList = ['Contents/Resources/app/bin/windsurf'];
+          else if (baseName.includes('trae')) cliRelList = ['Contents/Resources/app/bin/trae'];
+          else if (baseName.includes('kiro')) cliRelList = ['Contents/Resources/app/bin/kiro'];
+          else if (baseName.includes('positron')) cliRelList = ['Contents/Resources/app/bin/positron'];
+          else cliRelList = ['Contents/Resources/app/bin/code', 'Contents/Resources/app/bin/code-insiders'];
+        } else if (cliStyle === 'colon') {
+          if (baseName.includes('zed')) cliRelList = ['Contents/MacOS/cli'];
+          else if (baseName.includes('nova')) {
+            cliRelList = ['Contents/SharedSupport/nova'];
+            cliAbsList = ['/usr/local/bin/nova'];
+          } else cliRelList = ['Contents/SharedSupport/bin/subl'];
+        } else if (cliStyle === 'plus' && baseName.includes('bbedit')) {
+          cliRelList = ['Contents/Helpers/bbedit_tool'];
+          cliAbsList = ['/usr/local/bin/bbedit'];
+        } else if (cliStyle === 'mate') {
+          cliAbsList = ['/usr/local/bin/mate'];
+        }
+      }
+      for (const cand of [...cliRelList.map(rel => join(appPath, rel)), ...cliAbsList]) {
+        if (existsSync(cand)) {
+          cliBin = cand;
+          break;
+        }
+      }
+    } else if (baseName === 'xcode') {
+      if (existsSync('/usr/bin/xed')) cliBin = '/usr/bin/xed';
+    }
+  }
+  return { cliBin, cliStyle };
+}
+
+function spawnFileWithEditor(appPath, cliBin, cliStyle, safeTarget, line, isDir) {
+  const useLine = !isDir && line > 0 && Boolean(cliStyle);
+  const args = useLine ? buildEditorArgs(cliStyle, safeTarget, line) : [safeTarget];
+  if (process.platform === 'darwin') {
+    if (useLine && cliBin && existsSync(cliBin)) {
+      spawnDetached(cliBin, args);
+    } else if (/\.app$/i.test(appPath)) {
+      spawnDetached('open', ['-a', appPath, safeTarget]);
+    } else {
+      spawnDetached(appPath, args);
+    }
+    return;
+  }
+  const bin = (useLine && cliBin && existsSync(cliBin)) ? cliBin : appPath;
+  spawnDetached(bin, args);
 }
 
 async function handleContextActionRequest(session, payload) {
@@ -9716,13 +11305,10 @@ async function handleContextActionRequest(session, payload) {
         await fail('invalid-app');
         return;
       }
-      if (process.platform === 'darwin') {
-        if (targetType === 'file' && !localInfo.isDir && line > 0 && app.cliBin && existsSync(app.cliBin)) {
-          const cliArgs = app.cliStyle === 'goto' ? ['-g', `${safeTarget}:${line}`] : [`${safeTarget}:${line}`];
-          spawnDetached(app.cliBin, cliArgs);
-        } else {
-          spawnDetached('open', ['-a', app.path, safeTarget]);
-        }
+      if (targetType === 'file') {
+        spawnFileWithEditor(app.path, app.cliBin, app.cliStyle, safeTarget, line, localInfo.isDir);
+      } else if (process.platform === 'darwin') {
+        spawnDetached('open', ['-a', app.path, safeTarget]);
       } else {
         spawnDetached(app.path, [safeTarget]);
       }
@@ -9743,12 +11329,11 @@ async function handleContextActionRequest(session, payload) {
         await fail('invalid-app');
         return;
       }
-      if (process.platform === 'darwin') {
-        if (/\.app$/i.test(customApp.path)) {
-          spawnDetached('open', ['-a', customApp.path, safeTarget]);
-        } else {
-          spawnDetached(customApp.path, [safeTarget]);
-        }
+      if (targetType === 'file') {
+        const inferred = inferEditorCli(customApp.path);
+        spawnFileWithEditor(customApp.path, inferred.cliBin, inferred.cliStyle, safeTarget, line, localInfo.isDir);
+      } else if (process.platform === 'darwin' && /\.app$/i.test(customApp.path)) {
+        spawnDetached('open', ['-a', customApp.path, safeTarget]);
       } else {
         spawnDetached(customApp.path, [safeTarget]);
       }
@@ -9772,7 +11357,12 @@ async function handleContextActionRequest(session, payload) {
       if (process.platform === 'darwin') {
         spawnDetached('open', openDir && localInfo.isDir ? [safeTarget] : ['-R', safeTarget]);
       } else if (process.platform === 'win32') {
-        spawnDetached('explorer', openDir && localInfo.isDir ? [safeTarget] : [`/select,${safeTarget}`], false);
+        const cleanWinPath = safeTarget.replace(/"/g, '');
+        const isWinRoot = /^[A-Za-z]:\\$/.test(cleanWinPath);
+        const explorerArgs = (openDir && localInfo.isDir) || isWinRoot
+          ? [`"${cleanWinPath}"`]
+          : [`/select,"${cleanWinPath}"`];
+        spawnDetached('explorer.exe', explorerArgs, false, { windowsVerbatimArguments: true });
       } else {
         spawnDetached('xdg-open', [localInfo.isDir ? safeTarget : dirname(safeTarget)]);
       }
